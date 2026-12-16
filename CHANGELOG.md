@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.2.3] - 2026-12-16
+
+### Added
+- **Seamless Track Transitions & Background Prefetching:**
+  - Added Sonos native UPnP `AVTransport:1#SetNextAVTransportURI` (`av_set_next_transport_uri` / `queue_next_youtube_track`) so Sonos pre-buffers the next track in **Up Next** while the current song is still playing and transitions seamlessly.
+  - Added background URL prefetching (`prefetch_youtube_track` / `ensure_youtube_audio_url_cached`) for the next 2 tracks in **Up Next**, reusing warm cached URLs (`< 15m` TTL) so manual Next/Previous skips avoid cold `yt-dlp` delays.
+  - Updated `fetchPlaybackStatus` (`src/stores/sonos.ts`) to detect seamless Sonos hardware transitions via `trackUri`, automatically promoting the staged track into Now Playing, refreshing Lyrics, and staging the following track.
+- **GitHub Actions Automated macOS Releases (`.github/workflows/release.yml`):**
+  - Automated CI workflow that tests, builds, ad-hoc signs (`Info.plist` bound), packages a `.dmg`, and publishes a GitHub Release on every push to `main` or `v*` tag.
+
+### Improved
+- **Low-Latency `ffmpeg` Startup (`src-tauri/src/streamer/mod.rs`):**
+  - Tuned `ffmpeg` with `-probesize 32768 -analyzeduration 500000` and reduced initial first-byte verification buffer from `8192` to `2048` bytes so audio begins streaming to Sonos much faster.
+
+---
+
 ## [0.2.2] - 2026-12-16
 
 ### Fixed

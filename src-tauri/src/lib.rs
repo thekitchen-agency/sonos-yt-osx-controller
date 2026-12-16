@@ -8,8 +8,8 @@ use commands::{
     check_yt_cookies_status, discover_devices, get_playback_status, get_sonos_favorites,
     get_youtube_liked_music, get_youtube_lyrics, get_youtube_playlist_tracks,
     get_youtube_recommended, get_zone_groups, join_speaker_group, leave_speaker_group, next, pause,
-    play, play_sonos_favorite, previous, search_youtube_music, seek_track, set_volume,
-    set_yt_cookies_browser, stream_youtube_track,
+    play, play_sonos_favorite, prefetch_youtube_track, previous, queue_next_youtube_track,
+    search_youtube_music, seek_track, set_volume, set_yt_cookies_browser, stream_youtube_track,
 };
 use media_keys::MacMediaController;
 use sonos::models::{SharedSonosState, SonosControllerState};
@@ -71,6 +71,8 @@ pub fn run() {
             update_tray_state,
             set_yt_cookies_browser,
             check_yt_cookies_status,
+            prefetch_youtube_track,
+            queue_next_youtube_track,
             stream_youtube_track
         ])
         .run(tauri::generate_context!())

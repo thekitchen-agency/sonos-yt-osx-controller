@@ -338,6 +338,30 @@ pub async fn av_set_transport_uri(
     .map(|_| ())
 }
 
+/// Queue the next URI on Sonos (`SetNextAVTransportURI`) so the speaker pre-buffers and transitions
+/// seamlessly when the current track finishes.
+pub async fn av_set_next_transport_uri(
+    ip: &str,
+    next_uri: &str,
+    next_uri_metadata: &str,
+) -> Result<(), String> {
+    let escaped_uri = xml_escape(next_uri);
+    let escaped_metadata = xml_escape(next_uri_metadata);
+    let args = format!(
+        "<InstanceID>0</InstanceID><NextURI>{escaped_uri}</NextURI><NextURIMetaData>{escaped_metadata}</NextURIMetaData>"
+    );
+
+    send_soap_request(
+        ip,
+        AV_TRANSPORT_ENDPOINT,
+        AV_TRANSPORT_SERVICE,
+        "SetNextAVTransportURI",
+        &args,
+    )
+    .await
+    .map(|_| ())
+}
+
 /// Ensure a speaker is a standalone group coordinator if it was previously slaved to another room.
 pub async fn av_become_standalone_coordinator(ip: &str) -> Result<(), String> {
     send_soap_request(

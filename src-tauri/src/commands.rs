@@ -6,15 +6,14 @@ use crate::sonos::models::{
 };
 use crate::sonos::soap::{
     av_become_standalone_coordinator, av_join_group, av_leave_group, av_next, av_pause, av_play,
-    av_previous, av_seek, av_set_transport_uri, browse_favorites, fetch_playback_status,
-    get_zone_groups_with_volumes, play_favorite, rc_set_volume,
+    av_previous, av_seek, av_set_next_transport_uri, av_set_transport_uri, browse_favorites,
+    fetch_playback_status, get_zone_groups_with_volumes, play_favorite, rc_set_volume,
 };
 use crate::streamer::{
     build_youtube_didl_metadata, check_youtube_cookie_session, detect_local_lan_ip,
-    get_youtube_collection_tracks, get_youtube_personal_liked_tracks,
-    get_youtube_recommended_playlists, get_youtube_track_lyrics, is_valid_video_id,
-    resolve_youtube_audio_url, search_youtube_tracks, set_cookies_browser_pref,
-    start_stream_proxy_server,
+    ensure_youtube_audio_url_cached, get_youtube_collection_tracks,
+    get_youtube_personal_liked_tracks, get_youtube_recommended_playlists, get_youtube_track_lyrics,
+    is_valid_video_id, search_youtube_tracks, set_cookies_browser_pref, start_stream_proxy_server,
 };
 use tauri::State;
 
@@ -141,7 +140,7 @@ pub async fn seek_track(
     state: State<'_, SharedSonosState>,
 ) -> Result<(), String> {
     if let Some(vid) = video_id.filter(|v| is_valid_video_id(v)) {
-        resolve_youtube_audio_url(&vid).await?;
+        ensure_youtube_audio_url_cached(&vid).await?;
         let proxy_port = {
             let guard = state.read().await;
             guard.proxy_port
@@ -294,9 +293,8 @@ pub async fn stream_youtube_track(
     }
     let video_id = resolved_vid;
 
-    // 1. Pre-resolve & cache the direct YouTube audio URL BEFORE calling Sonos SetAVTransportURI + Play.
-    //    This prevents Sonos from timing out with UPnP 701 while waiting for yt-dlp to run.
-    resolve_youtube_audio_url(&video_id).await?;
+    // 1. Use cached pre-resolved URL if already warm (<15m), otherwise resolve via yt-dlp.
+    ensure_youtube_audio_url_cached(&video_id).await?;
 
     // 2. Ensure the background Axum stream proxy server is running
     let proxy_port = {
@@ -368,4 +366,52 @@ pub async fn stream_youtube_track(
     entry.track_uri = http_stream_url;
 
     Ok(())
+}
+
+/// Pre-resolve a queued YouTube track's audio URL in the background so switching to it is instant.
+#[tauri::command]
+pub async fn prefetch_youtube_track(video_id: String) -> Result<(), String> {
+    if !is_valid_video_id(&video_id) {
+        return Ok(());
+    }
+    ensure_youtube_audio_url_cached(&video_id).await.map(|_| ())
+}
+
+/// Pre-resolve and stage the next track on Sonos via `SetNextAVTransportURI` for seamless transitions.
+#[tauri::command]
+pub async fn queue_next_youtube_track(
+    speaker_ip: String,
+    video_id: String,
+    title: String,
+    artist: String,
+    state: State<'_, SharedSonosState>,
+) -> Result<(), String> {
+    if !is_valid_video_id(&video_id) {
+        return Err("Invalid YouTube video ID".to_string());
+    }
+
+    ensure_youtube_audio_url_cached(&video_id).await?;
+
+    let proxy_port = {
+        let guard = state.read().await;
+        guard.proxy_port
+    };
+    let active_port = if proxy_port == 0 {
+        let port = start_stream_proxy_server().await?;
+        let mut guard = state.write().await;
+        guard.proxy_port = port;
+        port
+    } else {
+        proxy_port
+    };
+
+    let lan_ip = detect_local_lan_ip()?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let next_url = format!("http://{lan_ip}:{active_port}/stream/{video_id}.mp3?t={ts}");
+    let didl_metadata = build_youtube_didl_metadata(&video_id, &next_url, &title, &artist);
+
+    av_set_next_transport_uri(&speaker_ip, &next_url, &didl_metadata).await
 }

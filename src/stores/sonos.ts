@@ -424,6 +424,55 @@ export const useSonosStore = defineStore("sonos", () => {
   let userPaused = false;
   let seekOffsetSec = 0;
   let consecutiveStreamFailures = 0;
+  let stagedNextVideoId: string | null = null;
+  let stagingInFlightId: string | null = null;
+
+  async function prefetchAndStageNextTrack() {
+    const speakerIp = selectedIp.value;
+    const first = ytQueue.value[0];
+    const second = ytQueue.value[1];
+
+    if (
+      speakerIp &&
+      first &&
+      first.videoId &&
+      !first.videoId.startsWith("album:") &&
+      !first.videoId.startsWith("playlist:") &&
+      stagedNextVideoId !== first.videoId &&
+      stagingInFlightId !== first.videoId
+    ) {
+      stagingInFlightId = first.videoId;
+      try {
+        await invoke("queue_next_youtube_track", {
+          speakerIp,
+          videoId: first.videoId,
+          title: first.title,
+          artist: first.artist,
+        });
+        stagedNextVideoId = first.videoId;
+      } catch {
+        // Fallback: still prefetch URL so manual/STOPPED advance is near-instant
+        void invoke("prefetch_youtube_track", { videoId: first.videoId }).catch(
+          () => {}
+        );
+      } finally {
+        if (stagingInFlightId === first.videoId) {
+          stagingInFlightId = null;
+        }
+      }
+    }
+
+    if (
+      second &&
+      second.videoId &&
+      !second.videoId.startsWith("album:") &&
+      !second.videoId.startsWith("playlist:")
+    ) {
+      void invoke("prefetch_youtube_track", { videoId: second.videoId }).catch(
+        () => {}
+      );
+    }
+  }
 
   function parseDurationToSeconds(timeStr?: string): number {
     if (!timeStr || timeStr === "NOT_IMPLEMENTED") return 0;
@@ -555,6 +604,41 @@ export const useSonosStore = defineStore("sonos", () => {
         status.volume = playbackStatus.value.volume;
       }
       if (selectedIp.value === ip) {
+        // Detect seamless hardware transition when Sonos auto-advances via SetNextAVTransportURI
+        if (
+          stagedNextVideoId &&
+          !streamingVideoId.value &&
+          status.trackUri?.includes(`/stream/${stagedNextVideoId}.mp3`) &&
+          currentYtTrack.value?.videoId !== stagedNextVideoId
+        ) {
+          const nextIdx = ytQueue.value.findIndex(
+            (t) => t.videoId === stagedNextVideoId
+          );
+          const promoted =
+            nextIdx !== -1 ? ytQueue.value.splice(nextIdx, 1)[0] : null;
+          if (promoted) {
+            if (currentYtTrack.value) {
+              ytHistory.value.push(currentYtTrack.value);
+            }
+            currentYtTrack.value = promoted;
+            stagedNextVideoId = null;
+            ytConfirmedPlaying = true;
+            consecutiveStreamFailures = 0;
+            ytStreamStartedAt = Date.now();
+            seekOffsetSec = 0;
+            currentPositionSec.value = parseDurationToSeconds(status.relTime);
+            const parsedDur = parseDurationToSeconds(promoted.duration);
+            currentDurationSec.value = parsedDur > 0 ? parsedDur : 210;
+            if (rightDrawerMode.value === "lyrics") {
+              void fetchLyricsForCurrentTrack(true);
+            }
+            if (autoplayEnabled.value && ytQueue.value.length <= 2) {
+              void ensureAutoplayRecommendations(promoted.videoId);
+            }
+            void prefetchAndStageNextTrack();
+          }
+        }
+
         // Keep rich YouTube Music metadata if Sonos is playing our local proxy stream
         if (
           currentYtTrack.value &&
@@ -721,6 +805,9 @@ export const useSonosStore = defineStore("sonos", () => {
         ytQueue.value.push(item);
         added++;
         if (added >= 15) break;
+      }
+      if (added > 0 && currentYtTrack.value) {
+        void prefetchAndStageNextTrack();
       }
     } catch {
       // Ignore transient radio recommendation errors
@@ -1133,6 +1220,8 @@ export const useSonosStore = defineStore("sonos", () => {
     currentYtTrack.value = track;
     userPaused = false;
     ytConfirmedPlaying = false;
+    stagedNextVideoId = null;
+    stagingInFlightId = null;
     ytStreamStartedAt = Date.now();
     seekOffsetSec = 0;
     currentPositionSec.value = 0;
@@ -1172,6 +1261,7 @@ export const useSonosStore = defineStore("sonos", () => {
         void fetchLyricsForCurrentTrack(true);
       }
       syncMacMenuBarTray();
+      void prefetchAndStageNextTrack();
 
       if (playbackStatus.value) {
         playbackStatus.value.title = track.title;

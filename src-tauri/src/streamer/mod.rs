@@ -177,6 +177,18 @@ fn format_ffmpeg_headers(headers_val: Option<&Value>) -> Option<String> {
     }
 }
 
+/// Return a cached non-expired audio URL immediately if available, otherwise resolve via `yt-dlp`.
+pub async fn ensure_youtube_audio_url_cached(video_id: &str) -> Result<String, String> {
+    if let Ok(cache) = RESOLVED_STREAM_URLS.read() {
+        if let Some(entry) = cache.get(video_id) {
+            if entry.resolved_at.elapsed() < STREAM_URL_CACHE_TTL {
+                return Ok(entry.url.clone());
+            }
+        }
+    }
+    resolve_youtube_audio_url(video_id).await
+}
+
 /// Pre-resolve and cache the direct YouTube audio stream URL and HTTP headers for `video_id`
 /// before telling Sonos to play.
 pub async fn resolve_youtube_audio_url(video_id: &str) -> Result<String, String> {
@@ -365,6 +377,10 @@ async fn spawn_verified_ffmpeg_stream(
         "-hide_banner",
         "-loglevel",
         "error",
+        "-probesize",
+        "32768",
+        "-analyzeduration",
+        "500000",
         "-reconnect",
         "1",
         "-reconnect_streamed",
@@ -398,7 +414,7 @@ async fn spawn_verified_ffmpeg_stream(
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut stdout = child.stdout.take()?;
 
-    let mut buf = vec![0u8; 8192];
+    let mut buf = vec![0u8; 2048];
     let n = tokio::time::timeout(Duration::from_secs(8), stdout.read(&mut buf))
         .await
         .ok()?
