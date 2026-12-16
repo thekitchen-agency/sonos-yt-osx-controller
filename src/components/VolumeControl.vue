@@ -56,6 +56,11 @@ const progressPercent = computed(() => {
   return Math.min(100, Math.max(0, (current / total) * 100));
 });
 
+function onScrubStart() {
+  scrubDraftSec.value = effectivePositionSec.value;
+  store.isScrubbing = true;
+}
+
 function onScrubInput(event: Event) {
   const target = event.target as HTMLInputElement;
   const val = Number.parseInt(target.value, 10);
@@ -340,6 +345,7 @@ function toggleMute() {
             '--slider-progress': `${progressPercent}%`,
           }"
           class="sonos-slider flex-1"
+          @pointerdown="onScrubStart"
           @input="onScrubInput"
           @change="onScrubCommit"
         />

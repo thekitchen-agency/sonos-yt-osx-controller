@@ -423,9 +423,11 @@ export const useSonosStore = defineStore("sonos", () => {
   let ytConfirmedPlaying = false;
   let userPaused = false;
   let seekOffsetSec = 0;
+  let seekSettleUntil = 0;
   let consecutiveStreamFailures = 0;
   let stagedNextVideoId: string | null = null;
   let stagingInFlightId: string | null = null;
+  let autoplayInFlightPromise: Promise<void> | null = null;
 
   async function prefetchAndStageNextTrack() {
     const speakerIp = selectedIp.value;
@@ -655,7 +657,11 @@ export const useSonosStore = defineStore("sonos", () => {
             currentDurationSec.value = ytDur;
           }
           const sonosRel = parseDurationToSeconds(status.relTime);
-          if (!isScrubbing.value && sonosRel > 0) {
+          if (
+            !isScrubbing.value &&
+            Date.now() > seekSettleUntil &&
+            sonosRel > 0
+          ) {
             currentPositionSec.value = Math.min(
               currentDurationSec.value || sonosRel + seekOffsetSec,
               seekOffsetSec + sonosRel
@@ -731,6 +737,7 @@ export const useSonosStore = defineStore("sonos", () => {
     if (!ip || isControlling.value) return;
 
     const currentlyPlaying = playbackStatus.value?.isPlaying ?? false;
+    const previousTransportState = playbackStatus.value?.transportState ?? "";
     isControlling.value = true;
     error.value = null;
 
@@ -745,11 +752,40 @@ export const useSonosStore = defineStore("sonos", () => {
       if (currentlyPlaying) {
         userPaused = true;
         await invoke("pause", { ip });
+        await fetchPlaybackStatus();
       } else {
         userPaused = false;
-        await invoke("play", { ip });
+        const wasStopped =
+          previousTransportState === "STOPPED" ||
+          previousTransportState === "NO_MEDIA_PRESENT";
+
+        let resumedOk = false;
+        if (!wasStopped) {
+          try {
+            await invoke("play", { ip });
+            await new Promise((r) => setTimeout(r, 400));
+            const check = await invoke<PlaybackStatus>("get_playback_status", {
+              ip,
+            });
+            resumedOk =
+              check.isPlaying ||
+              check.transportState === "PLAYING" ||
+              check.transportState === "TRANSITIONING";
+          } catch {
+            resumedOk = false;
+          }
+        }
+
+        // If Sonos dropped the idle HTTP proxy stream after a long pause, re-open it at the saved position
+        if (!resumedOk && currentYtTrack.value) {
+          const resumeAt = Math.max(0, Math.floor(currentPositionSec.value));
+          isControlling.value = false;
+          await seekToSeconds(resumeAt);
+          return;
+        }
+
+        await fetchPlaybackStatus();
       }
-      await fetchPlaybackStatus();
     } catch (err) {
       if (playbackStatus.value) {
         playbackStatus.value.isPlaying = currentlyPlaying;
@@ -761,9 +797,16 @@ export const useSonosStore = defineStore("sonos", () => {
     }
   }
 
-  async function ensureAutoplayRecommendations(seedOverride?: string) {
-    if (!autoplayEnabled.value || isFetchingAutoplay.value) return;
-    if (ytQueue.value.length > 2) return;
+  async function ensureAutoplayRecommendations(
+    seedOverride?: string,
+    force = false
+  ) {
+    if (!force && !autoplayEnabled.value) return;
+    if (autoplayInFlightPromise) {
+      await autoplayInFlightPromise;
+      return;
+    }
+    if (!force && ytQueue.value.length > 2) return;
 
     const lastQueued = ytQueue.value[ytQueue.value.length - 1];
     const seedId =
@@ -781,39 +824,48 @@ export const useSonosStore = defineStore("sonos", () => {
     }
 
     isFetchingAutoplay.value = true;
-    try {
-      const radioTracks = await invoke<YtTrackResult[]>(
-        "get_youtube_playlist_tracks",
-        {
-          playlistId: `RDAMVM${seedId}`,
-        }
-      );
+    autoplayInFlightPromise = (async () => {
+      try {
+        const radioTracks = await invoke<YtTrackResult[]>(
+          "get_youtube_playlist_tracks",
+          {
+            playlistId: `RDAMVM${seedId}`,
+          }
+        );
 
-      const usedIds = new Set<string>([
-        seedId,
-        ...(currentYtTrack.value ? [currentYtTrack.value.videoId] : []),
-        ...ytQueue.value.map((t) => t.videoId),
-        ...ytHistory.value.slice(-25).map((t) => t.videoId),
-      ]);
+        const usedIds = new Set<string>([
+          seedId,
+          ...(currentYtTrack.value ? [currentYtTrack.value.videoId] : []),
+          ...ytQueue.value.map((t) => t.videoId),
+          ...ytHistory.value.slice(-25).map((t) => t.videoId),
+        ]);
 
-      let added = 0;
-      for (const item of radioTracks) {
-        if (!item.videoId || usedIds.has(item.videoId) || isDisliked(item.videoId)) {
-          continue;
+        let added = 0;
+        for (const item of radioTracks) {
+          if (
+            !item.videoId ||
+            usedIds.has(item.videoId) ||
+            isDisliked(item.videoId)
+          ) {
+            continue;
+          }
+          usedIds.add(item.videoId);
+          ytQueue.value.push(item);
+          added++;
+          if (added >= 15) break;
         }
-        usedIds.add(item.videoId);
-        ytQueue.value.push(item);
-        added++;
-        if (added >= 15) break;
+        if (added > 0 && currentYtTrack.value) {
+          void prefetchAndStageNextTrack();
+        }
+      } catch {
+        // Ignore transient radio recommendation errors
+      } finally {
+        isFetchingAutoplay.value = false;
+        autoplayInFlightPromise = null;
       }
-      if (added > 0 && currentYtTrack.value) {
-        void prefetchAndStageNextTrack();
-      }
-    } catch {
-      // Ignore transient radio recommendation errors
-    } finally {
-      isFetchingAutoplay.value = false;
-    }
+    })();
+
+    await autoplayInFlightPromise;
   }
 
   function toggleAutoplay() {
@@ -828,21 +880,28 @@ export const useSonosStore = defineStore("sonos", () => {
       consecutiveStreamFailures = 0;
     }
 
-    if (
-      ytQueue.value.length === 0 &&
-      autoplayEnabled.value &&
-      currentYtTrack.value
-    ) {
-      await ensureAutoplayRecommendations(currentYtTrack.value.videoId);
+    if (ytQueue.value.length === 0 && currentYtTrack.value) {
+      // Wait for in-flight radio recommendations or force-fetch on manual Next click
+      if (autoplayEnabled.value || !isAutoAdvance) {
+        await ensureAutoplayRecommendations(
+          currentYtTrack.value.videoId,
+          !isAutoAdvance
+        );
+      }
     }
 
     // If we have queued YouTube Music tracks, advance to the next track in our YT Queue
     if (ytQueue.value.length > 0 && selectedIp.value) {
       const nextItem = ytQueue.value.shift();
       if (nextItem) {
-        await streamYouTubeTrack(nextItem, false, isAutoAdvance);
+        await streamYouTubeTrack(nextItem, false, isAutoAdvance, true);
         return;
       }
+    }
+
+    // Do not send raw UPnP Next on a single ad-hoc HTTP YouTube stream (Sonos rejects with 701)
+    if (currentYtTrack.value) {
+      return;
     }
 
     const ip = selectedIp.value;
@@ -864,13 +923,17 @@ export const useSonosStore = defineStore("sonos", () => {
   }
 
   async function previousTrack() {
-    if (ytHistory.value.length > 0 && selectedIp.value) {
+    // Standard player behavior on YouTube tracks: >3s in or no history restarts current track at 0:00
+    if (currentYtTrack.value && selectedIp.value) {
+      if (currentPositionSec.value > 3 || ytHistory.value.length === 0) {
+        await seekToSeconds(0);
+        return;
+      }
       const prevItem = ytHistory.value.pop();
       if (prevItem) {
-        if (currentYtTrack.value) {
-          ytQueue.value.unshift(currentYtTrack.value);
-        }
-        await streamYouTubeTrack(prevItem, false);
+        ytQueue.value.unshift(currentYtTrack.value);
+        // Pass recordHistory=false so we don't push the current track right back onto ytHistory
+        await streamYouTubeTrack(prevItem, false, false, false);
         return;
       }
     }
@@ -1163,7 +1226,8 @@ export const useSonosStore = defineStore("sonos", () => {
   async function streamYouTubeTrack(
     track: YtTrackResult,
     queueRemaining = true,
-    isAutoAdvance = false
+    isAutoAdvance = false,
+    recordHistory = true
   ) {
     const speakerIp = selectedIp.value;
     if (!speakerIp) {
@@ -1214,7 +1278,11 @@ export const useSonosStore = defineStore("sonos", () => {
       return;
     }
 
-    if (currentYtTrack.value && currentYtTrack.value.videoId !== track.videoId) {
+    if (
+      recordHistory &&
+      currentYtTrack.value &&
+      currentYtTrack.value.videoId !== track.videoId
+    ) {
       ytHistory.value.push(currentYtTrack.value);
     }
     currentYtTrack.value = track;
@@ -1310,11 +1378,19 @@ export const useSonosStore = defineStore("sonos", () => {
 
     currentPositionSec.value = clamped;
     seekOffsetSec = clamped;
+    // Block poll relTime overwrites while Sonos switches to the new ffmpeg -ss stream
+    seekSettleUntil = Date.now() + 3500;
+    userPaused = false;
+    ytConfirmedPlaying = false;
+    stagedNextVideoId = null;
+    stagingInFlightId = null;
     ytStreamStartedAt = Date.now();
     isScrubbing.value = false;
 
     if (playbackStatus.value) {
       playbackStatus.value.relTime = formatSecondsToTime(clamped);
+      playbackStatus.value.isPlaying = true;
+      playbackStatus.value.transportState = "PLAYING";
     }
 
     try {
@@ -1325,6 +1401,9 @@ export const useSonosStore = defineStore("sonos", () => {
         title: currentYtTrack.value?.title ?? null,
         artist: currentYtTrack.value?.artist ?? null,
       });
+      ytStreamStartedAt = Date.now();
+      seekSettleUntil = Date.now() + 2500;
+      void prefetchAndStageNextTrack();
     } catch (err) {
       error.value =
         err instanceof Error

@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.2.4] - 2026-12-16
+
+### Fixed
+- **Resume After Long Pause (`togglePlayPause`):** Automatically re-opens the YouTube Music stream at the saved `currentPositionSec` via `seekToSeconds` if Sonos dropped the idle HTTP proxy connection while paused.
+- **Scrub Bar Stability (`seekToSeconds`, `fetchPlaybackStatus`, `VolumeControl.vue`):** Added a `seekSettleUntil` guard window so status polling no longer overwrites the scrub position with pre-seek `relTime` while `ffmpeg -ss` starts, locked `isScrubbing` immediately on `@pointerdown`, and re-staged `SetNextAVTransportURI` after seeking.
+- **Next & Previous Transport Controls (`nextTrack`, `previousTrack`):**
+  - Pressing **Previous** now restarts the current track at `0:00` when `> 3s` in or when history is empty, and pops `ytHistory` without re-pushing the departing track (`recordHistory = false`), eliminating the 2-song ping-pong loop.
+  - Pressing **Next** on a single track now awaits any in-flight Autoplay Radio fetch (`autoplayInFlightPromise`) and force-fetches related tracks when the queue is empty instead of sending an unsupported raw UPnP `Next` to a single HTTP stream.
+
+---
+
 ## [0.2.3] - 2026-12-16
 
 ### Added
