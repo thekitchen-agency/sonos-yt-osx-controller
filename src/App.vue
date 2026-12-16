@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted } from "vue";
+import { onMounted, onUnmounted, ref } from "vue";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import CollectionDetailView from "./components/CollectionDetailView.vue";
@@ -12,6 +12,29 @@ import { useSonosStore } from "./stores/sonos";
 import type { ActiveTab, YtTrackResult } from "./types/sonos";
 
 const store = useSonosStore();
+const SIDEBAR_STORAGE_KEY = "sonos_left_sidebar_open_v1";
+const isLeftSidebarOpen = ref<boolean>(
+  (() => {
+    try {
+      const saved = window.localStorage.getItem(SIDEBAR_STORAGE_KEY);
+      return saved === null ? true : saved === "true";
+    } catch {
+      return true;
+    }
+  })()
+);
+
+function toggleLeftSidebar() {
+  isLeftSidebarOpen.value = !isLeftSidebarOpen.value;
+  try {
+    window.localStorage.setItem(
+      SIDEBAR_STORAGE_KEY,
+      String(isLeftSidebarOpen.value)
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 const navItems: { id: ActiveTab; label: string }[] = [
   { id: "youtube", label: "Home & Explore" },
@@ -137,6 +160,11 @@ function onGlobalKeydown(event: KeyboardEvent) {
     void store.previousTrack();
     return;
   }
+  if (!isTyping && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "b") {
+    event.preventDefault();
+    toggleLeftSidebar();
+    return;
+  }
   if (!isTyping && tag !== "button" && event.code === "Space") {
     event.preventDefault();
     void store.togglePlayPause();
@@ -204,8 +232,36 @@ onUnmounted(() => {
       data-tauri-drag-region
       class="h-14 px-5 pl-22 flex items-center justify-between gap-6 border-b border-zinc-800/60 bg-zinc-950/95 shrink-0"
     >
-      <!-- Subtle Brand Mark -->
-      <div data-tauri-drag-region class="flex items-center gap-2 shrink-0">
+      <!-- Sidebar Toggle & Subtle Brand Mark -->
+      <div data-tauri-drag-region class="flex items-center gap-2.5 shrink-0">
+        <button
+          type="button"
+          :aria-expanded="isLeftSidebarOpen"
+          aria-label="Toggle left sidebar"
+          title="Toggle Sidebar (⌘B)"
+          class="p-1.5 min-w-8 min-h-8 rounded-lg transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500"
+          :class="
+            isLeftSidebarOpen
+              ? 'text-zinc-200 hover:bg-zinc-900'
+              : 'text-amber-400 bg-amber-500/10 hover:bg-amber-500/20'
+          "
+          @click="toggleLeftSidebar"
+        >
+          <svg
+            aria-hidden="true"
+            class="w-4 h-4"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <rect x="3" y="3" width="18" height="18" rx="3" />
+            <line x1="9" y1="3" x2="9" y2="21" />
+          </svg>
+        </button>
+
         <span
           class="w-6 h-6 rounded-lg bg-gradient-to-br from-amber-400 to-orange-500 text-zinc-950 flex items-center justify-center font-bold text-[11px] shadow-sm"
           aria-hidden="true"
@@ -408,8 +464,9 @@ onUnmounted(() => {
 
     <!-- Clean 2-Column Workspace + Collapsible Right Drawer (Queue / Lyrics) -->
     <div class="flex-1 flex min-h-0 overflow-hidden">
-      <!-- Left Sidebar: Pure Music Navigation & Recommended Mixes -->
+      <!-- Left Sidebar: Pure Music Navigation & Recommended Mixes (Collapsible) -->
       <aside
+        v-if="isLeftSidebarOpen"
         aria-label="Library and recommended mixes"
         class="w-60 border-r border-zinc-800/60 bg-zinc-950/70 p-4 flex flex-col gap-6 overflow-y-auto shrink-0"
       >

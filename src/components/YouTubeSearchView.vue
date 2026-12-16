@@ -78,6 +78,8 @@ const activeSectionTitle = computed(() => {
 });
 
 function onScrollContainer(event: Event) {
+  // Only auto-paginate on scroll when viewing a single filtered tab so grouped sections below never jump
+  if (selectedGroupFilter.value === "all") return;
   const el = event.target as HTMLElement | null;
   if (!el || store.isLoadingMoreYt || store.isSearchingYt) return;
   const remaining = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -364,6 +366,11 @@ onMounted(() => {
         <ul
           role="list"
           class="divide-y divide-zinc-800/40"
+          :class="
+            selectedGroupFilter === 'all'
+              ? 'max-h-[540px] overflow-y-auto rounded-2xl bg-zinc-900/35 border border-zinc-800/60 p-1.5'
+              : ''
+          "
         >
           <li
             v-for="(track, index) in singleTracks"

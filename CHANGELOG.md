@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.2.6] - 2026-12-16
+
+### Improved
+- **Collapsible Left Sidebar (`App.vue`):** Added a macOS-style sidebar toggle button in the top header and a **`⌘B`** keyboard shortcut with `localStorage` persistence so the center workspace can expand to full width.
+- **Clamped Top Tracks Panel (`YouTubeSearchView.vue`):** Contained **Top Tracks (Singles & Songs)** inside a fixed-height scrollable box (`max-h-[540px]`) in `All Grouped` view and disabled automatic scroll-bottom lazy loading in grouped view so **Albums** and **Playlists** below never jump while scrolling.
+
+---
+
 ## [0.2.5] - 2026-12-16
 
 ### Improved
