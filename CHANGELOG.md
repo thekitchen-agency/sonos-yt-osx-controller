@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.2.5] - 2026-12-16
+
+### Improved
+- **Desktop Horizontal Carousel Sliders (`YouTubeSearchView.vue`):**
+  - Replaced responsive scaling grids in **Recommended Playlists & Mixes**, **Albums**, and **Playlists & Mixes** with fixed-width (`w-44`) snap-scrolling horizontal carousels so widening the window naturally displays more covers at crisp, consistent sizes.
+  - Removed the **Show All / Show Fewer** toggle and added left/right scroll arrow buttons (`‹` / `›`) alongside trackpad horizontal scrolling and hover-revealed play controls.
+
+---
+
 ## [0.2.4] - 2026-12-16
 
 ### Fixed

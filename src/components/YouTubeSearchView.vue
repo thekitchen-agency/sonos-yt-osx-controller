@@ -32,13 +32,19 @@ async function handleOpenCollection(item: YtTrackResult) {
 
 type GroupFilter = "all" | "single" | "album" | "playlist";
 const selectedGroupFilter = ref<GroupFilter>("all");
-const showAllRecommended = ref<boolean>(false);
+const recommendedSliderRef = ref<HTMLElement | null>(null);
+const albumsSliderRef = ref<HTMLElement | null>(null);
+const playlistsSliderRef = ref<HTMLElement | null>(null);
 
-const displayedRecommended = computed<YtTrackResult[]>(() =>
-  showAllRecommended.value
-    ? store.recommendedPlaylists
-    : store.recommendedPlaylists.slice(0, 4)
-);
+function scrollSlider(el: HTMLElement | null, direction: -1 | 1) {
+  if (!el) return;
+  const step = Math.max(320, Math.floor(el.clientWidth * 0.8));
+  el.scrollBy({ left: direction * step, behavior: "smooth" });
+}
+
+function scrollRecommended(direction: -1 | 1) {
+  scrollSlider(recommendedSliderRef.value, direction);
+}
 
 const singleTracks = computed<YtTrackResult[]>(() =>
   store.ytResults.filter((t) => !t.category || t.category === "single")
@@ -195,30 +201,58 @@ onMounted(() => {
           </h2>
         </div>
 
-        <button
-          v-if="store.recommendedPlaylists.length > 4"
-          type="button"
-          class="px-3 py-1 min-h-7 rounded-lg text-xs font-medium text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-emerald-400"
-          @click="showAllRecommended = !showAllRecommended"
-        >
-          {{
-            showAllRecommended
-              ? "Show Fewer"
-              : `Show All (${store.recommendedPlaylists.length})`
-          }}
-        </button>
+        <div class="flex items-center gap-1.5">
+          <button
+            type="button"
+            aria-label="Scroll recommended playlists left"
+            class="p-1.5 min-w-7 min-h-7 rounded-full text-zinc-400 hover:text-zinc-100 bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500"
+            @click="scrollRecommended(-1)"
+          >
+            <svg
+              aria-hidden="true"
+              class="w-3.5 h-3.5"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+            >
+              <path d="m15 18-6-6 6-6" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            aria-label="Scroll recommended playlists right"
+            class="p-1.5 min-w-7 min-h-7 rounded-full text-zinc-400 hover:text-zinc-100 bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500"
+            @click="scrollRecommended(1)"
+          >
+            <svg
+              aria-hidden="true"
+              class="w-3.5 h-3.5"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+            >
+              <path d="m9 18 6-6-6-6" />
+            </svg>
+          </button>
+        </div>
       </div>
 
-      <ul role="list" class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <ul
+        ref="recommendedSliderRef"
+        role="list"
+        class="flex gap-3.5 overflow-x-auto scroll-smooth snap-x snap-mandatory pb-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      >
         <li
-          v-for="mix in displayedRecommended"
+          v-for="mix in store.recommendedPlaylists"
           :key="`rec-mix-${mix.videoId}`"
-          class="group relative flex flex-col rounded-2xl bg-zinc-900/70 hover:bg-zinc-800/80 border border-zinc-800/80 hover:border-emerald-500/40 p-3 transition-all"
+          class="group relative flex flex-col w-44 shrink-0 snap-start rounded-2xl bg-zinc-900/60 hover:bg-zinc-800/80 border border-zinc-800/70 hover:border-zinc-700 p-2.5 transition-all"
         >
-          <div class="relative aspect-square w-full rounded-xl overflow-hidden bg-zinc-950 mb-3">
+          <div class="relative aspect-square w-full rounded-xl overflow-hidden bg-zinc-950 mb-2.5">
             <button
               type="button"
-              class="block w-full h-full cursor-pointer focus-visible:outline-2 focus-visible:outline-emerald-400"
+              class="block w-full h-full cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500"
               :aria-label="`Inspect tracks for ${mix.title}`"
               @click="handleOpenCollection(mix)"
             >
@@ -231,16 +265,15 @@ onMounted(() => {
               />
             </button>
 
-            <span
-              class="pointer-events-none absolute top-2 left-2 px-2 py-0.5 rounded-md bg-zinc-950/85 border border-zinc-700/70 text-[10px] font-semibold uppercase tracking-wide text-emerald-300"
-            >
-              Mix
-            </span>
-
             <button
               type="button"
               :disabled="!store.selectedIp || store.streamingVideoId === mix.videoId"
-              class="absolute bottom-2 right-2 w-10 h-10 rounded-full bg-amber-500 text-zinc-950 shadow-lg flex items-center justify-center hover:bg-amber-400 hover:scale-105 transition-all cursor-pointer disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-white"
+              class="absolute bottom-2 right-2 w-9 h-9 rounded-full bg-amber-500 text-zinc-950 shadow-lg flex items-center justify-center hover:bg-amber-400 hover:scale-105 transition-all cursor-pointer disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-white"
+              :class="
+                store.streamingVideoId === mix.videoId
+                  ? 'opacity-100'
+                  : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+              "
               :aria-label="`Play ${mix.title} on Sonos`"
               @click="store.streamYouTubeTrack(mix, false)"
             >
@@ -258,7 +291,7 @@ onMounted(() => {
               <svg
                 v-else
                 aria-hidden="true"
-                class="w-5 h-5 translate-x-0.5"
+                class="w-4 h-4 translate-x-0.5"
                 viewBox="0 0 24 24"
                 fill="currentColor"
               >
@@ -269,24 +302,15 @@ onMounted(() => {
 
           <button
             type="button"
-            class="text-left text-xs font-semibold text-zinc-100 hover:text-emerald-300 line-clamp-1 cursor-pointer focus-visible:outline-2 focus-visible:outline-emerald-400 rounded"
+            class="text-left text-xs font-semibold text-zinc-100 hover:text-amber-300 line-clamp-1 cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500 rounded"
             :title="mix.title"
             @click="handleOpenCollection(mix)"
           >
             {{ mix.title }}
           </button>
-          <div class="flex items-center justify-between gap-1.5 mt-1">
-            <p class="text-[11px] text-zinc-400 truncate">
-              {{ mix.artist }}
-            </p>
-            <button
-              type="button"
-              class="text-[10px] font-medium text-emerald-300 hover:text-emerald-200 px-1.5 py-0.5 min-h-6 rounded bg-emerald-500/10 border border-emerald-500/30 cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-emerald-400"
-              @click="handleOpenCollection(mix)"
-            >
-              Tracks
-            </button>
-          </div>
+          <p class="text-[11px] text-zinc-400 truncate mt-0.5">
+            {{ mix.artist }}
+          </p>
         </li>
       </ul>
     </section>
@@ -534,50 +558,76 @@ onMounted(() => {
             </h2>
           </div>
 
-          <button
-            type="button"
-            :disabled="store.isLoadingMoreYt"
-            class="px-3 py-1 rounded-lg text-xs font-medium text-sky-300 bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 transition-colors cursor-pointer disabled:opacity-50"
-            @click="store.loadMoreYouTubeResults('album')"
-          >
-            {{ store.isLoadingMoreYt ? "Loading…" : "+ Load More Albums" }}
-          </button>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              :disabled="store.isLoadingMoreYt"
+              class="px-2.5 py-1 min-h-7 rounded-full text-[11px] font-medium text-sky-300 bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 transition-colors cursor-pointer disabled:opacity-50"
+              @click="store.loadMoreYouTubeResults('album')"
+            >
+              {{ store.isLoadingMoreYt ? "Loading…" : "+ More" }}
+            </button>
+            <button
+              type="button"
+              aria-label="Scroll albums left"
+              class="p-1.5 min-w-7 min-h-7 rounded-full text-zinc-400 hover:text-zinc-100 bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500"
+              @click="scrollSlider(albumsSliderRef, -1)"
+            >
+              <svg aria-hidden="true" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="m15 18-6-6 6-6" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              aria-label="Scroll albums right"
+              class="p-1.5 min-w-7 min-h-7 rounded-full text-zinc-400 hover:text-zinc-100 bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500"
+              @click="scrollSlider(albumsSliderRef, 1)"
+            >
+              <svg aria-hidden="true" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="m9 18 6-6-6-6" />
+              </svg>
+            </button>
+          </div>
         </div>
 
-        <ul role="list" class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <ul
+          ref="albumsSliderRef"
+          role="list"
+          class="flex gap-3.5 overflow-x-auto scroll-smooth snap-x snap-mandatory pb-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        >
           <li
             v-for="album in albumItems"
             :key="`album-${album.videoId}`"
-            class="group relative flex flex-col rounded-2xl bg-zinc-900/70 hover:bg-zinc-800/80 border border-zinc-800/80 hover:border-sky-500/40 p-3 transition-all"
+            class="group relative flex flex-col w-44 shrink-0 snap-start rounded-2xl bg-zinc-900/60 hover:bg-zinc-800/80 border border-zinc-800/70 hover:border-zinc-700 p-2.5 transition-all"
           >
-            <div
-              class="relative aspect-square w-full rounded-xl overflow-hidden bg-zinc-950 mb-3 cursor-pointer"
-              @click="handleOpenCollection(album)"
-            >
-              <img
-                v-if="album.thumbnailUrl"
-                :src="album.thumbnailUrl"
-                :alt="`Album art for ${album.title}`"
-                class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-              />
-              <span
-                class="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-zinc-950/85 border border-zinc-700/70 text-[10px] font-semibold uppercase tracking-wide text-sky-300"
+            <div class="relative aspect-square w-full rounded-xl overflow-hidden bg-zinc-950 mb-2.5">
+              <button
+                type="button"
+                class="block w-full h-full cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500"
+                :aria-label="`Inspect tracks for album ${album.title}`"
+                @click="handleOpenCollection(album)"
               >
-                Album
-              </span>
-              <span
-                class="absolute bottom-2 left-2 px-1.5 py-0.5 rounded bg-zinc-950/85 text-[10px] font-mono text-zinc-200"
-              >
-                {{ album.duration }}
-              </span>
+                <img
+                  v-if="album.thumbnailUrl"
+                  :src="album.thumbnailUrl"
+                  :alt="`Album art for ${album.title}`"
+                  class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                  loading="lazy"
+                />
+              </button>
 
               <button
                 type="button"
                 :disabled="!store.selectedIp || store.streamingVideoId === album.videoId"
-                class="absolute bottom-2 right-2 w-10 h-10 rounded-full bg-amber-500 text-zinc-950 shadow-lg flex items-center justify-center hover:bg-amber-400 hover:scale-105 transition-all cursor-pointer disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-white"
-                @click.stop="store.streamYouTubeTrack(album, false)"
+                class="absolute bottom-2 right-2 w-9 h-9 rounded-full bg-amber-500 text-zinc-950 shadow-lg flex items-center justify-center hover:bg-amber-400 hover:scale-105 transition-all cursor-pointer disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-white"
+                :class="
+                  store.streamingVideoId === album.videoId
+                    ? 'opacity-100'
+                    : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+                "
+                :aria-label="`Play album ${album.title} on Sonos`"
+                @click="store.streamYouTubeTrack(album, false)"
               >
-                <span class="visually-hidden">Play album {{ album.title }}</span>
                 <svg
                   v-if="store.streamingVideoId === album.videoId"
                   aria-hidden="true"
@@ -592,7 +642,7 @@ onMounted(() => {
                 <svg
                   v-else
                   aria-hidden="true"
-                  class="w-5 h-5 translate-x-0.5"
+                  class="w-4 h-4 translate-x-0.5"
                   viewBox="0 0 24 24"
                   fill="currentColor"
                 >
@@ -603,33 +653,15 @@ onMounted(() => {
 
             <button
               type="button"
-              class="text-left text-xs font-semibold text-zinc-100 hover:text-sky-300 line-clamp-1 cursor-pointer"
+              class="text-left text-xs font-semibold text-zinc-100 hover:text-amber-300 line-clamp-1 cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500 rounded"
               :title="album.title"
               @click="handleOpenCollection(album)"
             >
               {{ album.title }}
             </button>
-            <div class="flex items-center justify-between gap-1.5 mt-1">
-              <p class="text-[11px] text-zinc-400 truncate">
-                {{ album.artist }}
-              </p>
-              <div class="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  class="text-[10px] font-medium text-sky-300 hover:text-sky-200 px-1.5 py-0.5 rounded bg-sky-500/10 border border-sky-500/30 cursor-pointer"
-                  @click="handleOpenCollection(album)"
-                >
-                  Tracks
-                </button>
-                <button
-                  type="button"
-                  class="text-[10px] font-medium text-zinc-400 hover:text-amber-300 px-1.5 py-0.5 rounded bg-zinc-950/60 border border-zinc-800 cursor-pointer"
-                  @click="store.addToQueue(album)"
-                >
-                  + Queue
-                </button>
-              </div>
-            </div>
+            <p class="text-[11px] text-zinc-400 truncate mt-0.5">
+              {{ album.artist }} · {{ album.duration }}
+            </p>
           </li>
         </ul>
       </div>
@@ -654,50 +686,76 @@ onMounted(() => {
             </h2>
           </div>
 
-          <button
-            type="button"
-            :disabled="store.isLoadingMoreYt"
-            class="px-3 py-1 rounded-lg text-xs font-medium text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 transition-colors cursor-pointer disabled:opacity-50"
-            @click="store.loadMoreYouTubeResults('playlist')"
-          >
-            {{ store.isLoadingMoreYt ? "Loading…" : "+ Load More Playlists" }}
-          </button>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              :disabled="store.isLoadingMoreYt"
+              class="px-2.5 py-1 min-h-7 rounded-full text-[11px] font-medium text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 transition-colors cursor-pointer disabled:opacity-50"
+              @click="store.loadMoreYouTubeResults('playlist')"
+            >
+              {{ store.isLoadingMoreYt ? "Loading…" : "+ More" }}
+            </button>
+            <button
+              type="button"
+              aria-label="Scroll playlists left"
+              class="p-1.5 min-w-7 min-h-7 rounded-full text-zinc-400 hover:text-zinc-100 bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500"
+              @click="scrollSlider(playlistsSliderRef, -1)"
+            >
+              <svg aria-hidden="true" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="m15 18-6-6 6-6" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              aria-label="Scroll playlists right"
+              class="p-1.5 min-w-7 min-h-7 rounded-full text-zinc-400 hover:text-zinc-100 bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500"
+              @click="scrollSlider(playlistsSliderRef, 1)"
+            >
+              <svg aria-hidden="true" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="m9 18 6-6-6-6" />
+              </svg>
+            </button>
+          </div>
         </div>
 
-        <ul role="list" class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <ul
+          ref="playlistsSliderRef"
+          role="list"
+          class="flex gap-3.5 overflow-x-auto scroll-smooth snap-x snap-mandatory pb-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        >
           <li
             v-for="pl in playlistItems"
             :key="`playlist-${pl.videoId}`"
-            class="group relative flex flex-col rounded-2xl bg-zinc-900/70 hover:bg-zinc-800/80 border border-zinc-800/80 hover:border-emerald-500/40 p-3 transition-all"
+            class="group relative flex flex-col w-44 shrink-0 snap-start rounded-2xl bg-zinc-900/60 hover:bg-zinc-800/80 border border-zinc-800/70 hover:border-zinc-700 p-2.5 transition-all"
           >
-            <div
-              class="relative aspect-square w-full rounded-xl overflow-hidden bg-zinc-950 mb-3 cursor-pointer"
-              @click="handleOpenCollection(pl)"
-            >
-              <img
-                v-if="pl.thumbnailUrl"
-                :src="pl.thumbnailUrl"
-                :alt="`Artwork for playlist ${pl.title}`"
-                class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-              />
-              <span
-                class="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-zinc-950/85 border border-zinc-700/70 text-[10px] font-semibold uppercase tracking-wide text-emerald-300"
+            <div class="relative aspect-square w-full rounded-xl overflow-hidden bg-zinc-950 mb-2.5">
+              <button
+                type="button"
+                class="block w-full h-full cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500"
+                :aria-label="`Inspect tracks for playlist ${pl.title}`"
+                @click="handleOpenCollection(pl)"
               >
-                Playlist
-              </span>
-              <span
-                class="absolute bottom-2 left-2 px-1.5 py-0.5 rounded bg-zinc-950/85 text-[10px] font-mono text-zinc-200"
-              >
-                {{ pl.duration }}
-              </span>
+                <img
+                  v-if="pl.thumbnailUrl"
+                  :src="pl.thumbnailUrl"
+                  :alt="`Artwork for playlist ${pl.title}`"
+                  class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                  loading="lazy"
+                />
+              </button>
 
               <button
                 type="button"
                 :disabled="!store.selectedIp || store.streamingVideoId === pl.videoId"
-                class="absolute bottom-2 right-2 w-10 h-10 rounded-full bg-amber-500 text-zinc-950 shadow-lg flex items-center justify-center hover:bg-amber-400 hover:scale-105 transition-all cursor-pointer disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-white"
-                @click.stop="store.streamYouTubeTrack(pl, false)"
+                class="absolute bottom-2 right-2 w-9 h-9 rounded-full bg-amber-500 text-zinc-950 shadow-lg flex items-center justify-center hover:bg-amber-400 hover:scale-105 transition-all cursor-pointer disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-white"
+                :class="
+                  store.streamingVideoId === pl.videoId
+                    ? 'opacity-100'
+                    : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+                "
+                :aria-label="`Play playlist ${pl.title} on Sonos`"
+                @click="store.streamYouTubeTrack(pl, false)"
               >
-                <span class="visually-hidden">Play playlist {{ pl.title }}</span>
                 <svg
                   v-if="store.streamingVideoId === pl.videoId"
                   aria-hidden="true"
@@ -712,7 +770,7 @@ onMounted(() => {
                 <svg
                   v-else
                   aria-hidden="true"
-                  class="w-5 h-5 translate-x-0.5"
+                  class="w-4 h-4 translate-x-0.5"
                   viewBox="0 0 24 24"
                   fill="currentColor"
                 >
@@ -723,33 +781,15 @@ onMounted(() => {
 
             <button
               type="button"
-              class="text-left text-xs font-semibold text-zinc-100 hover:text-emerald-300 line-clamp-1 cursor-pointer"
+              class="text-left text-xs font-semibold text-zinc-100 hover:text-amber-300 line-clamp-1 cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500 rounded"
               :title="pl.title"
               @click="handleOpenCollection(pl)"
             >
               {{ pl.title }}
             </button>
-            <div class="flex items-center justify-between gap-1.5 mt-1">
-              <p class="text-[11px] text-zinc-400 truncate">
-                {{ pl.artist }}
-              </p>
-              <div class="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  class="text-[10px] font-medium text-emerald-300 hover:text-emerald-200 px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30 cursor-pointer"
-                  @click="handleOpenCollection(pl)"
-                >
-                  Tracks
-                </button>
-                <button
-                  type="button"
-                  class="text-[10px] font-medium text-zinc-400 hover:text-amber-300 px-1.5 py-0.5 rounded bg-zinc-950/60 border border-zinc-800 cursor-pointer"
-                  @click="store.addToQueue(pl)"
-                >
-                  + Queue
-                </button>
-              </div>
-            </div>
+            <p class="text-[11px] text-zinc-400 truncate mt-0.5">
+              {{ pl.artist }}
+            </p>
           </li>
         </ul>
       </div>
