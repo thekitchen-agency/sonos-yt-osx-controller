@@ -1,0 +1,91 @@
+name: Build & Release macOS App
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run frontend type-check & Rust tests
+        run: |
+          npm run build
+          cd src-tauri && cargo test
+
+      - name: Read app version
+        id: version
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Build macOS .app bundle
+        run: npm run tauri build -- --bundles app
+
+      - name: Ad-hoc sign .app bundle (binds Info.plist for macOS Local Network privacy)
+        run: |
+          APP_PATH="src-tauri/target/release/bundle/macos/Sonos Controller.app"
+          codesign --force --deep --sign - "$APP_PATH"
+          codesign -dvvv "$APP_PATH"
+
+      - name: Create DMG installer from signed .app
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          APP_PATH="src-tauri/target/release/bundle/macos/Sonos Controller.app"
+          DMG_STAGE="dmg-stage"
+          DMG_OUT="Sonos-Controller_${VERSION}_aarch64.dmg"
+
+          rm -rf "$DMG_STAGE" "$DMG_OUT"
+          mkdir -p "$DMG_STAGE"
+          cp -R "$APP_PATH" "$DMG_STAGE/"
+          ln -s /Applications "$DMG_STAGE/Applications"
+
+          hdiutil create \
+            -volname "Sonos Controller" \
+            -srcfolder "$DMG_STAGE" \
+            -ov \
+            -format UDZO \
+            "$DMG_OUT"
+
+          ls -lh "$DMG_OUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: "Sonos Controller ${{ steps.version.outputs.tag }}"
+          generate_release_notes: true
+          files: |
+            Sonos-Controller_${{ steps.version.outputs.version }}_aarch64.dmg
