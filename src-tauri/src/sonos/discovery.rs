@@ -139,16 +139,10 @@ pub async fn discover_sonos_devices() -> Result<Vec<SonosDevice>, String> {
         .ok()
         .and_then(|s| s.parse::<Ipv4Addr>().ok());
 
-    let bind_addr: SocketAddr = lan_ipv4
-        .map(|ip| SocketAddr::from((ip, 0)))
-        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
-
-    let socket = match UdpSocket::bind(bind_addr).await {
-        Ok(s) => s,
-        Err(_) => UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0)))
-            .await
-            .map_err(|e| format!("Failed to bind UDP socket for SSDP discovery: {e}"))?,
-    };
+    // Bind to 0.0.0.0:0 so macOS receives both multicast and unicast SSDP replies on en0
+    let socket = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0)))
+        .await
+        .map_err(|e| format!("Failed to bind UDP socket for SSDP discovery: {e}"))?;
 
     let _ = socket.set_broadcast(true);
     let _ = socket.set_multicast_ttl_v4(4);

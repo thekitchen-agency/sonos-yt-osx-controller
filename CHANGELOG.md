@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.2.2] - 2026-12-16
+
+### Fixed
+- **Multi-Profile Chromium Cookie Scanning & Auto-Detection (`src-tauri/src/streamer/mod.rs`):**
+  - Added `list_chromium_cookie_profiles` so Chrome, Brave, and Arc verification checks real profile folders containing a `Cookies` database (preventing false errors on empty folders), scans multiple Chrome profiles (`Default`, `Profile *`), caches the verified `yt-dlp` profile spec (`RESOLVED_COOKIE_SPEC`), and falls back to `yt-dlp`'s built-in browser lookup when macOS restricts `read_dir`.
+  - Updated `Auto` mode to scan installed browsers automatically and query `https://www.youtube.com/playlist?list=LM` directly without redirect overhead.
+- **macOS SSDP Discovery Socket Binding (`src-tauri/src/sonos/discovery.rs`):**
+  - Bound the SSDP M-SEARCH UDP socket to `0.0.0.0:0` so macOS receives both multicast and unicast Sonos replies reliably while keeping the `/24` port-`1400` HTTP fallback scan.
+
+---
+
 ## [0.2.1] - 2026-12-16
 
 ### Added

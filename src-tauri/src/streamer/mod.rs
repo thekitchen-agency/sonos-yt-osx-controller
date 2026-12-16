@@ -25,6 +25,11 @@ use tokio_util::io::ReaderStream;
 static YT_COOKIES_BROWSER: LazyLock<RwLock<String>> =
     LazyLock::new(|| RwLock::new("auto".to_string()));
 
+/// Verified concrete `yt-dlp --cookies-from-browser` spec (e.g. `chrome:Profile 10`) discovered by
+/// `check_youtube_cookie_session`, reused by streaming and `Sync YT Likes`.
+static RESOLVED_COOKIE_SPEC: LazyLock<RwLock<Option<String>>> =
+    LazyLock::new(|| RwLock::new(None));
+
 /// Cached direct YouTube audio stream URL with matching HTTP headers and resolution timestamp.
 #[derive(Clone, Debug)]
 struct ResolvedStream {
@@ -48,6 +53,9 @@ static SEARCH_CONTINUATIONS: LazyLock<RwLock<HashMap<String, String>>> =
 pub fn set_cookies_browser_pref(browser: &str) {
     if let Ok(mut guard) = YT_COOKIES_BROWSER.write() {
         *guard = browser.trim().to_lowercase();
+    }
+    if let Ok(mut spec) = RESOLVED_COOKIE_SPEC.write() {
+        *spec = None;
     }
 }
 
@@ -122,11 +130,24 @@ fn resolve_ffmpeg_bin() -> Option<String> {
 /// and detected macOS browser profile directories.
 fn resolve_cookie_browser_candidates() -> Vec<Option<String>> {
     let pref = get_cookies_browser_pref();
+    if pref == "none" {
+        return vec![None];
+    }
+
+    if let Ok(guard) = RESOLVED_COOKIE_SPEC.read() {
+        if let Some(ref verified) = *guard {
+            return vec![Some(verified.clone()), None];
+        }
+    }
+
+    if pref == "auto" || pref.is_empty() {
+        return vec![None];
+    }
+
     let home = std::env::var("HOME").unwrap_or_default();
     let arc_profile = format!("{home}/Library/Application Support/Arc/User Data");
 
     match pref.as_str() {
-        "none" | "auto" | "" => vec![None],
         "arc" => vec![Some(format!("chrome:{arc_profile}")), None],
         "chrome" | "safari" | "brave" | "firefox" | "edge" | "vivaldi" => {
             vec![Some(pref), None]
@@ -1561,14 +1582,22 @@ pub async fn get_youtube_personal_liked_tracks() -> Result<Vec<YtTrackResult>, S
 
     let pref = get_cookies_browser_pref();
     let home = std::env::var("HOME").unwrap_or_default();
-    let browser_spec = match pref.as_str() {
-        "arc" => format!("chrome:{home}/Library/Application Support/Arc/User Data"),
-        "chrome" | "safari" | "brave" | "firefox" | "edge" | "vivaldi" => pref,
-        _ => {
-            return Err(
-                "Select your signed-in browser (Chrome, Arc, Safari, etc.) in the top Cookie selector to sync your YouTube Music Liked Songs."
-                    .to_string(),
-            );
+    let verified_spec = RESOLVED_COOKIE_SPEC
+        .read()
+        .ok()
+        .and_then(|g| g.clone());
+    let browser_spec = if let Some(spec) = verified_spec {
+        spec
+    } else {
+        match pref.as_str() {
+            "arc" => format!("chrome:{home}/Library/Application Support/Arc/User Data"),
+            "chrome" | "safari" | "brave" | "firefox" | "edge" | "vivaldi" => pref,
+            _ => {
+                return Err(
+                    "Select your signed-in browser (Chrome, Arc, Safari, etc.) in Settings to sync your YouTube Music Liked Songs."
+                        .to_string(),
+                );
+            }
         }
     };
 
@@ -1743,53 +1772,141 @@ pub async fn get_youtube_track_lyrics(video_id: &str) -> Result<YtLyricsResult, 
         .ok_or_else(|| "Lyrics are not available for this track.".to_string())
 }
 
-/// Check whether the chosen browser is installed, readable by `yt-dlp`, and signed into YouTube Music (`list=LM`).
+/// Discover all Chromium profile directories inside `user_data_dir` that actually contain a `Cookies` DB.
+fn list_chromium_cookie_profiles(user_data_dir: &str) -> Vec<(String, String)> {
+    let mut profiles = Vec::new();
+    let Ok(entries) = std::fs::read_dir(user_data_dir) else {
+        return profiles;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name == "Guest Profile" || name == "System Profile" {
+            continue;
+        }
+        if path.join("Cookies").is_file() {
+            let full_path = path.to_string_lossy().to_string();
+            profiles.push((name, full_path));
+        }
+    }
+    // Check Default first, then Profile *
+    profiles.sort_by(|a, b| {
+        let a_def = a.0 == "Default";
+        let b_def = b.0 == "Default";
+        b_def.cmp(&a_def).then_with(|| a.0.cmp(&b.0))
+    });
+    profiles
+}
+
+/// Check whether the chosen browser is installed, has a real cookie database, is readable by `yt-dlp`,
+/// and is signed into YouTube Music (`list=LM`). Automatically scans multiple Chrome/Brave/Arc profiles,
+/// and when `browser` is `"auto"`, scans installed Chromium/Firefox browsers automatically.
 pub async fn check_youtube_cookie_session(browser: &str) -> Result<YtCookieStatus, String> {
     let normalized = browser.trim().to_lowercase();
-    if normalized.is_empty() || normalized == "auto" || normalized == "none" {
+    if normalized == "none" {
+        if let Ok(mut spec) = RESOLVED_COOKIE_SPEC.write() {
+            *spec = None;
+        }
         return Ok(YtCookieStatus {
             browser: normalized,
             status: "unconfigured".to_string(),
-            message: "Unauthenticated mode. Pick a browser to verify your YouTube Music login."
+            message: "Cookies disabled. Select a browser to verify your YouTube Music login."
                 .to_string(),
         });
     }
 
     let home = std::env::var("HOME").unwrap_or_default();
-    let (label, profile_path, yt_spec): (String, String, String) = match normalized.as_str() {
-        "chrome" => (
-            "Google Chrome".to_string(),
-            format!("{home}/Library/Application Support/Google/Chrome"),
-            "chrome".to_string(),
+    let (label, candidate_specs): (String, Vec<(String, String)>) = match normalized.as_str() {
+        "auto" | "" => {
+            let mut specs = Vec::new();
+            let chrome_dir = format!("{home}/Library/Application Support/Google/Chrome");
+            let chrome_profiles = list_chromium_cookie_profiles(&chrome_dir);
+            if chrome_profiles.is_empty() {
+                specs.push(("Chrome".to_string(), "chrome".to_string()));
+            } else {
+                for (name, _) in chrome_profiles {
+                    specs.push((format!("Chrome ({name})"), format!("chrome:{name}")));
+                }
+            }
+            let brave_dir = format!("{home}/Library/Application Support/BraveSoftware/Brave-Browser");
+            for (name, _) in list_chromium_cookie_profiles(&brave_dir) {
+                specs.push((format!("Brave ({name})"), format!("brave:{name}")));
+            }
+            let arc_dir = format!("{home}/Library/Application Support/Arc/User Data");
+            for (name, full_path) in list_chromium_cookie_profiles(&arc_dir) {
+                specs.push((format!("Arc ({name})"), format!("chrome:{full_path}")));
+            }
+            let firefox_dir = format!("{home}/Library/Application Support/Firefox/Profiles");
+            if std::path::Path::new(&firefox_dir).exists() {
+                specs.push(("Firefox".to_string(), "firefox".to_string()));
+            }
+            ("installed browsers".to_string(), specs)
+        }
+        "chrome" => {
+            let dir = format!("{home}/Library/Application Support/Google/Chrome");
+            let mut specs: Vec<(String, String)> = list_chromium_cookie_profiles(&dir)
+                .into_iter()
+                .map(|(name, _)| (name.clone(), format!("chrome:{name}")))
+                .collect();
+            if specs.is_empty() {
+                // Fallback to yt-dlp's built-in Chrome discovery if macOS restricts read_dir
+                specs.push(("Default".to_string(), "chrome".to_string()));
+            }
+            ("Google Chrome".to_string(), specs)
+        }
+        "arc" => {
+            let dir = format!("{home}/Library/Application Support/Arc/User Data");
+            let specs = list_chromium_cookie_profiles(&dir)
+                .into_iter()
+                .map(|(name, full_path)| (name, format!("chrome:{full_path}")))
+                .collect();
+            ("Arc".to_string(), specs)
+        }
+        "brave" => {
+            let dir = format!("{home}/Library/Application Support/BraveSoftware/Brave-Browser");
+            let mut specs: Vec<(String, String)> = list_chromium_cookie_profiles(&dir)
+                .into_iter()
+                .map(|(name, _)| (name.clone(), format!("brave:{name}")))
+                .collect();
+            if specs.is_empty() {
+                specs.push(("Default".to_string(), "brave".to_string()));
+            }
+            ("Brave".to_string(), specs)
+        }
+        "firefox" => {
+            let dir = format!("{home}/Library/Application Support/Firefox/Profiles");
+            let specs = if std::path::Path::new(&dir).exists() {
+                vec![("Default".to_string(), "firefox".to_string())]
+            } else {
+                Vec::new()
+            };
+            ("Firefox".to_string(), specs)
+        }
+        "safari" => {
+            let dir = format!("{home}/Library/Containers/com.apple.Safari/Data/Library/Cookies");
+            let specs = if std::path::Path::new(&dir).exists() {
+                vec![("Safari".to_string(), "safari".to_string())]
+            } else {
+                Vec::new()
+            };
+            ("Safari".to_string(), specs)
+        }
+        other => (
+            other.to_string(),
+            vec![(other.to_string(), other.to_string())],
         ),
-        "arc" => (
-            "Arc".to_string(),
-            format!("{home}/Library/Application Support/Arc/User Data"),
-            format!("chrome:{home}/Library/Application Support/Arc/User Data"),
-        ),
-        "brave" => (
-            "Brave".to_string(),
-            format!("{home}/Library/Application Support/BraveSoftware/Brave-Browser"),
-            "brave".to_string(),
-        ),
-        "firefox" => (
-            "Firefox".to_string(),
-            format!("{home}/Library/Application Support/Firefox/Profiles"),
-            "firefox".to_string(),
-        ),
-        "safari" => (
-            "Safari".to_string(),
-            format!("{home}/Library/Containers/com.apple.Safari/Data/Library/Cookies"),
-            "safari".to_string(),
-        ),
-        other => (other.to_string(), String::new(), other.to_string()),
     };
 
-    if !profile_path.is_empty() && !std::path::Path::new(&profile_path).exists() {
+    if candidate_specs.is_empty() {
         return Ok(YtCookieStatus {
             browser: normalized,
             status: "not_installed".to_string(),
-            message: format!("{label} profile was not found on this Mac."),
+            message: format!("No {label} cookie database was found on this Mac."),
         });
     }
 
@@ -1801,49 +1918,77 @@ pub async fn check_youtube_cookie_session(browser: &str) -> Result<YtCookieStatu
         });
     };
 
-    let output = Command::new(&yt_bin)
-        .env("PATH", enriched_path_env())
-        .args([
-            "--cookies-from-browser",
-            &yt_spec,
-            "--flat-playlist",
-            "--playlist-end",
-            "1",
-            "--dump-json",
-            "--no-warnings",
-            "https://music.youtube.com/playlist?list=LM",
-        ])
-        .output()
-        .await
-        .map_err(|e| format!("Failed to invoke yt-dlp: {e}"))?;
+    let mut last_permission_hint: Option<String> = None;
+    let mut saw_readable_but_signed_out = false;
+    let mut last_err = String::new();
 
-    let stdout_str = String::from_utf8_lossy(&output.stdout);
-    let stderr_str = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let stderr_lower = stderr_str.to_lowercase();
+    for (profile_name, yt_spec) in &candidate_specs {
+        let output = Command::new(&yt_bin)
+            .env("PATH", enriched_path_env())
+            .args([
+                "--cookies-from-browser",
+                yt_spec,
+                "--flat-playlist",
+                "--playlist-end",
+                "1",
+                "--dump-json",
+                "--no-warnings",
+                "https://www.youtube.com/playlist?list=LM",
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("Failed to invoke yt-dlp: {e}"))?;
 
-    if output.status.success() && !parse_yt_dlp_json_lines(&stdout_str).is_empty() {
-        return Ok(YtCookieStatus {
-            browser: normalized,
-            status: "valid".to_string(),
-            message: format!("Signed into YouTube Music via {label}."),
-        });
+        let stdout_str = String::from_utf8_lossy(&output.stdout);
+        let stderr_str = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stderr_lower = stderr_str.to_lowercase();
+
+        if output.status.success() && !parse_yt_dlp_json_lines(&stdout_str).is_empty() {
+            if let Ok(mut spec_guard) = RESOLVED_COOKIE_SPEC.write() {
+                *spec_guard = Some(yt_spec.clone());
+            }
+            let detail = if normalized == "auto" || normalized.is_empty() {
+                profile_name.clone()
+            } else if candidate_specs.len() > 1 {
+                format!("{label} ({profile_name})")
+            } else {
+                label.clone()
+            };
+            return Ok(YtCookieStatus {
+                browser: normalized,
+                status: "valid".to_string(),
+                message: format!("Signed into YouTube Music via {detail}."),
+            });
+        }
+
+        if stderr_lower.contains("operation not permitted")
+            || stderr_lower.contains("permission")
+            || stderr_lower.contains("full disk access")
+            || stderr_lower.contains("keychain")
+            || stderr_lower.contains("failed to decrypt")
+            || stderr_lower.contains("could not copy")
+        {
+            last_permission_hint = Some(if normalized == "safari" {
+                "Safari cookies require Full Disk Access for Sonos Controller in macOS Privacy & Security."
+                    .to_string()
+            } else {
+                format!(
+                    "macOS blocked reading {label} cookies. Allow Keychain access when prompted or try another browser."
+                )
+            });
+        } else if output.status.success()
+            || stderr_lower.contains("sign in")
+            || stderr_lower.contains("private")
+            || stderr_lower.contains("unviewable")
+            || stderr_lower.contains("does not exist")
+        {
+            saw_readable_but_signed_out = true;
+        } else if !stderr_str.is_empty() {
+            last_err = stderr_str.lines().last().unwrap_or(&stderr_str).to_string();
+        }
     }
 
-    if stderr_lower.contains("operation not permitted")
-        || stderr_lower.contains("permission")
-        || stderr_lower.contains("full disk access")
-        || stderr_lower.contains("keychain")
-        || stderr_lower.contains("failed to decrypt")
-        || stderr_lower.contains("could not copy")
-    {
-        let hint = if normalized == "safari" {
-            "Safari cookies require Full Disk Access for Sonos Controller in macOS Privacy & Security."
-                .to_string()
-        } else {
-            format!(
-                "macOS blocked reading {label} cookies. Allow Keychain access when prompted or try another browser."
-            )
-        };
+    if let Some(hint) = last_permission_hint {
         return Ok(YtCookieStatus {
             browser: normalized,
             status: "permission_error".to_string(),
@@ -1851,17 +1996,14 @@ pub async fn check_youtube_cookie_session(browser: &str) -> Result<YtCookieStatu
         });
     }
 
-    if output.status.success()
-        || stderr_lower.contains("sign in")
-        || stderr_lower.contains("private")
-        || stderr_lower.contains("unviewable")
-        || stderr_lower.contains("does not exist")
-    {
+    if saw_readable_but_signed_out {
         return Ok(YtCookieStatus {
             browser: normalized,
             status: "not_signed_in".to_string(),
             message: format!(
-                "{label} cookies are readable, but no active music.youtube.com login was found."
+                "{label} cookies are readable ({} profile{} checked), but no active music.youtube.com login was found.",
+                candidate_specs.len(),
+                if candidate_specs.len() == 1 { "" } else { "s" }
             ),
         });
     }
@@ -1869,10 +2011,10 @@ pub async fn check_youtube_cookie_session(browser: &str) -> Result<YtCookieStatu
     Ok(YtCookieStatus {
         browser: normalized,
         status: "error".to_string(),
-        message: if stderr_str.is_empty() {
+        message: if last_err.is_empty() {
             format!("Could not verify {label} session.")
         } else {
-            stderr_str.lines().last().unwrap_or(&stderr_str).to_string()
+            last_err
         },
     })
 }
