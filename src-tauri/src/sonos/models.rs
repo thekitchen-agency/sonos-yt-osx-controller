@@ -108,6 +108,14 @@ pub struct YtLyricsResult {
     pub source: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct YtCookieStatus {
+    pub browser: String,
+    pub status: String,
+    pub message: String,
+}
+
 #[derive(Debug, Default)]
 pub struct SonosControllerState {
     pub active_devices: Vec<SonosDevice>,

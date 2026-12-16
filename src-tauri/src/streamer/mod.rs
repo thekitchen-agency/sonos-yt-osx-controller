@@ -1,4 +1,4 @@
-use crate::sonos::models::{YtLyricsResult, YtTrackResult};
+use crate::sonos::models::{YtCookieStatus, YtLyricsResult, YtTrackResult};
 use crate::sonos::soap::xml_escape;
 use axum::{
     body::Body,
@@ -1741,6 +1741,140 @@ pub async fn get_youtube_track_lyrics(video_id: &str) -> Result<YtLyricsResult, 
 
     extract_lyrics_shelf(&browse_json)
         .ok_or_else(|| "Lyrics are not available for this track.".to_string())
+}
+
+/// Check whether the chosen browser is installed, readable by `yt-dlp`, and signed into YouTube Music (`list=LM`).
+pub async fn check_youtube_cookie_session(browser: &str) -> Result<YtCookieStatus, String> {
+    let normalized = browser.trim().to_lowercase();
+    if normalized.is_empty() || normalized == "auto" || normalized == "none" {
+        return Ok(YtCookieStatus {
+            browser: normalized,
+            status: "unconfigured".to_string(),
+            message: "Unauthenticated mode. Pick a browser to verify your YouTube Music login."
+                .to_string(),
+        });
+    }
+
+    let home = std::env::var("HOME").unwrap_or_default();
+    let (label, profile_path, yt_spec): (String, String, String) = match normalized.as_str() {
+        "chrome" => (
+            "Google Chrome".to_string(),
+            format!("{home}/Library/Application Support/Google/Chrome"),
+            "chrome".to_string(),
+        ),
+        "arc" => (
+            "Arc".to_string(),
+            format!("{home}/Library/Application Support/Arc/User Data"),
+            format!("chrome:{home}/Library/Application Support/Arc/User Data"),
+        ),
+        "brave" => (
+            "Brave".to_string(),
+            format!("{home}/Library/Application Support/BraveSoftware/Brave-Browser"),
+            "brave".to_string(),
+        ),
+        "firefox" => (
+            "Firefox".to_string(),
+            format!("{home}/Library/Application Support/Firefox/Profiles"),
+            "firefox".to_string(),
+        ),
+        "safari" => (
+            "Safari".to_string(),
+            format!("{home}/Library/Containers/com.apple.Safari/Data/Library/Cookies"),
+            "safari".to_string(),
+        ),
+        other => (other.to_string(), String::new(), other.to_string()),
+    };
+
+    if !profile_path.is_empty() && !std::path::Path::new(&profile_path).exists() {
+        return Ok(YtCookieStatus {
+            browser: normalized,
+            status: "not_installed".to_string(),
+            message: format!("{label} profile was not found on this Mac."),
+        });
+    }
+
+    let Some(yt_bin) = resolve_yt_dlp_bin() else {
+        return Ok(YtCookieStatus {
+            browser: normalized,
+            status: "error".to_string(),
+            message: "yt-dlp is not installed (`brew install yt-dlp`).".to_string(),
+        });
+    };
+
+    let output = Command::new(&yt_bin)
+        .env("PATH", enriched_path_env())
+        .args([
+            "--cookies-from-browser",
+            &yt_spec,
+            "--flat-playlist",
+            "--playlist-end",
+            "1",
+            "--dump-json",
+            "--no-warnings",
+            "https://music.youtube.com/playlist?list=LM",
+        ])
+        .output()
+        .await
+        .map_err(|e| format!("Failed to invoke yt-dlp: {e}"))?;
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let stderr_str = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stderr_lower = stderr_str.to_lowercase();
+
+    if output.status.success() && !parse_yt_dlp_json_lines(&stdout_str).is_empty() {
+        return Ok(YtCookieStatus {
+            browser: normalized,
+            status: "valid".to_string(),
+            message: format!("Signed into YouTube Music via {label}."),
+        });
+    }
+
+    if stderr_lower.contains("operation not permitted")
+        || stderr_lower.contains("permission")
+        || stderr_lower.contains("full disk access")
+        || stderr_lower.contains("keychain")
+        || stderr_lower.contains("failed to decrypt")
+        || stderr_lower.contains("could not copy")
+    {
+        let hint = if normalized == "safari" {
+            "Safari cookies require Full Disk Access for Sonos Controller in macOS Privacy & Security."
+                .to_string()
+        } else {
+            format!(
+                "macOS blocked reading {label} cookies. Allow Keychain access when prompted or try another browser."
+            )
+        };
+        return Ok(YtCookieStatus {
+            browser: normalized,
+            status: "permission_error".to_string(),
+            message: hint,
+        });
+    }
+
+    if output.status.success()
+        || stderr_lower.contains("sign in")
+        || stderr_lower.contains("private")
+        || stderr_lower.contains("unviewable")
+        || stderr_lower.contains("does not exist")
+    {
+        return Ok(YtCookieStatus {
+            browser: normalized,
+            status: "not_signed_in".to_string(),
+            message: format!(
+                "{label} cookies are readable, but no active music.youtube.com login was found."
+            ),
+        });
+    }
+
+    Ok(YtCookieStatus {
+        browser: normalized,
+        status: "error".to_string(),
+        message: if stderr_str.is_empty() {
+            format!("Could not verify {label} session.")
+        } else {
+            stderr_str.lines().last().unwrap_or(&stderr_str).to_string()
+        },
+    })
 }
 
 #[cfg(test)]

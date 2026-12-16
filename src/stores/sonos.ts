@@ -10,6 +10,7 @@ import type {
   SonosFavoriteItem,
   SonosZoneGroup,
   TrackRating,
+  YtCookieStatus,
   YtLyricsResult,
   YtTrackResult,
 } from "../types/sonos";
@@ -19,6 +20,7 @@ const VOLUME_DEBOUNCE_MS = 140;
 const YT_SEARCH_DEBOUNCE_MS = 380;
 const LIKED_TRACKS_STORAGE_KEY = "sonos_yt_liked_tracks_v1";
 const DISLIKED_IDS_STORAGE_KEY = "sonos_yt_disliked_ids_v1";
+const COOKIES_BROWSER_STORAGE_KEY = "sonos_yt_cookies_browser_v1";
 
 function loadStoredJson<T>(key: string, fallback: T): T {
   try {
@@ -69,7 +71,11 @@ export const useSonosStore = defineStore("sonos", () => {
   const isSearchingYt = ref<boolean>(false);
   const isLoadingMoreYt = ref<boolean>(false);
   const streamingVideoId = ref<string | null>(null);
-  const ytCookiesBrowser = ref<string>("auto");
+  const ytCookiesBrowser = ref<string>(
+    loadStoredJson<string>(COOKIES_BROWSER_STORAGE_KEY, "auto")
+  );
+  const ytCookieStatus = ref<YtCookieStatus | null>(null);
+  const isCheckingCookies = ref<boolean>(false);
 
   // Up Next Queue & History for continuous YouTube Music playback
   const ytQueue = ref<YtTrackResult[]>([]);
@@ -449,12 +455,38 @@ export const useSonosStore = defineStore("sonos", () => {
     return devices.value.find((d) => d.ip === selectedIp.value) ?? null;
   });
 
-  async function setYtCookiesBrowser(browser: string) {
+  async function checkYtCookiesStatus(browserOverride?: string) {
+    const target = (browserOverride ?? ytCookiesBrowser.value).trim();
+    isCheckingCookies.value = true;
+    try {
+      ytCookieStatus.value = await invoke<YtCookieStatus>(
+        "check_yt_cookies_status",
+        { browser: target }
+      );
+    } catch (err) {
+      ytCookieStatus.value = {
+        browser: target,
+        status: "error",
+        message:
+          err instanceof Error
+            ? err.message
+            : String(err || "Unable to verify browser session"),
+      };
+    } finally {
+      isCheckingCookies.value = false;
+    }
+  }
+
+  async function setYtCookiesBrowser(browser: string, verify = true) {
     ytCookiesBrowser.value = browser;
+    persistStoredJson(COOKIES_BROWSER_STORAGE_KEY, browser);
     try {
       await invoke("set_yt_cookies_browser", { browser });
     } catch {
       // Ignore if backend not ready
+    }
+    if (verify) {
+      await checkYtCookiesStatus(browser);
     }
   }
 
@@ -1268,6 +1300,9 @@ export const useSonosStore = defineStore("sonos", () => {
     isLoadingMoreYt,
     streamingVideoId,
     ytCookiesBrowser,
+    ytCookieStatus,
+    isCheckingCookies,
+    checkYtCookiesStatus,
     ytQueue,
     ytHistory,
     currentYtTrack,

@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.2.1] - 2026-12-16
+
+### Added
+- **YouTube Music Browser Cookie Verification & Persistence:**
+  - Added `check_yt_cookies_status` (`check_youtube_cookie_session`) verifying whether the chosen macOS browser profile exists, is readable by `yt-dlp`, and has an active `music.youtube.com` login (`list=LM`).
+  - Added a live color-coded session status badge (`valid`, `not_signed_in`, `permission_error`, `not_installed`, `unconfigured`) and **Verify** button inside the **Settings** popover, with `localStorage` persistence for the selected browser.
+
+### Fixed
+- **macOS SSDP Discovery Startup Error (`Failed to send SSDP M-SEARCH packet`):**
+  - Updated `discover_sonos_devices` (`src-tauri/src/sonos/discovery.rs`) to bind to the host Mac's active LAN IPv4 interface and added a fast `/24` port-`1400` HTTP fallback scan (`fallback_subnet_scan`) when multicast is blocked by a VPN, router, or macOS privacy.
+  - Added `src-tauri/Info.plist` with `NSLocalNetworkUsageDescription` so macOS Sequoia properly grants Local Network permission to bundled `.app` builds.
+
+---
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

@@ -1,6 +1,6 @@
 [package]
 name = "sonos-controller"
-version = "0.2.0"
+version = "0.2.1"
 description = "A minimalist macOS Sonos Controller Desktop Utility"
 authors = ["SonosController"]
 edition = "2021"

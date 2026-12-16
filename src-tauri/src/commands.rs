@@ -2,7 +2,7 @@ use crate::media_keys::MacMediaController;
 use crate::sonos::discovery::discover_sonos_devices;
 use crate::sonos::models::{
     PlaybackStatus, SharedSonosState, SonosDevice, SonosFavoriteItem, SonosZoneGroup,
-    YtLyricsResult, YtTrackResult,
+    YtCookieStatus, YtLyricsResult, YtTrackResult,
 };
 use crate::sonos::soap::{
     av_become_standalone_coordinator, av_join_group, av_leave_group, av_next, av_pause, av_play,
@@ -10,9 +10,10 @@ use crate::sonos::soap::{
     get_zone_groups_with_volumes, play_favorite, rc_set_volume,
 };
 use crate::streamer::{
-    build_youtube_didl_metadata, detect_local_lan_ip, get_youtube_collection_tracks,
-    get_youtube_personal_liked_tracks, get_youtube_recommended_playlists, get_youtube_track_lyrics,
-    is_valid_video_id, resolve_youtube_audio_url, search_youtube_tracks, set_cookies_browser_pref,
+    build_youtube_didl_metadata, check_youtube_cookie_session, detect_local_lan_ip,
+    get_youtube_collection_tracks, get_youtube_personal_liked_tracks,
+    get_youtube_recommended_playlists, get_youtube_track_lyrics, is_valid_video_id,
+    resolve_youtube_audio_url, search_youtube_tracks, set_cookies_browser_pref,
     start_stream_proxy_server,
 };
 use tauri::State;
@@ -262,6 +263,11 @@ pub async fn leave_speaker_group(member_ip: String) -> Result<(), String> {
 pub async fn set_yt_cookies_browser(browser: String) -> Result<(), String> {
     set_cookies_browser_pref(&browser);
     Ok(())
+}
+
+#[tauri::command]
+pub async fn check_yt_cookies_status(browser: String) -> Result<YtCookieStatus, String> {
+    check_youtube_cookie_session(&browser).await
 }
 
 #[tauri::command]

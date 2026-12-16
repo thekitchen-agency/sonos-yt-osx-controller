@@ -1,8 +1,9 @@
 use crate::sonos::models::SonosDevice;
+use crate::streamer::detect_local_lan_ip;
 use futures::future::join_all;
 use reqwest::Client;
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
@@ -99,78 +100,131 @@ async fn fetch_device_description(client: &Client, location: String) -> Option<S
     parse_device_description_xml(&xml_body, &location, &ip)
 }
 
+/// Fast fallback subnet scan on Sonos port 1400 when SSDP multicast is blocked by macOS/VPN/router.
+async fn fallback_subnet_scan(lan_ip: Ipv4Addr) -> Vec<SonosDevice> {
+    let [a, b, c, self_last] = lan_ip.octets();
+    let client = match Client::builder()
+        .connect_timeout(Duration::from_millis(350))
+        .timeout(Duration::from_millis(700))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut found = Vec::new();
+    // Scan in batches of 48 hosts to avoid overwhelming the macOS socket table
+    let hosts: Vec<u8> = (1u8..=254u8).filter(|&d| d != self_last).collect();
+    for chunk in hosts.chunks(48) {
+        let tasks = chunk.iter().map(|&d| {
+            let url = format!("http://{a}.{b}.{c}.{d}:1400/xml/device_description.xml");
+            let c_ref = client.clone();
+            async move { fetch_device_description(&c_ref, url).await }
+        });
+        for dev in join_all(tasks).await.into_iter().flatten() {
+            found.push(dev);
+        }
+    }
+    found
+}
+
 /// Broadcast an SSDP M-SEARCH multicast query on `239.255.255.250:1900` and fetch metadata
 /// for all responding Sonos ZonePlayer devices on the local network.
 pub async fn discover_sonos_devices() -> Result<Vec<SonosDevice>, String> {
-    let bind_addr: SocketAddr = "0.0.0.0:0"
-        .parse()
-        .map_err(|e| format!("Invalid bind address: {e}"))?;
     let multicast_addr: SocketAddr = SSDP_MULTICAST_ADDR
         .parse()
         .map_err(|e| format!("Invalid multicast address: {e}"))?;
 
-    let socket = UdpSocket::bind(bind_addr)
-        .await
-        .map_err(|e| format!("Failed to bind UDP socket for SSDP discovery: {e}"))?;
+    let lan_ipv4: Option<Ipv4Addr> = detect_local_lan_ip()
+        .ok()
+        .and_then(|s| s.parse::<Ipv4Addr>().ok());
+
+    let bind_addr: SocketAddr = lan_ipv4
+        .map(|ip| SocketAddr::from((ip, 0)))
+        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+
+    let socket = match UdpSocket::bind(bind_addr).await {
+        Ok(s) => s,
+        Err(_) => UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0)))
+            .await
+            .map_err(|e| format!("Failed to bind UDP socket for SSDP discovery: {e}"))?,
+    };
 
     let _ = socket.set_broadcast(true);
     let _ = socket.set_multicast_ttl_v4(4);
 
     let packet = build_msearch_packet();
+    let mut locations = HashSet::new();
+    let mut ssdp_err: Option<String> = None;
 
     // Send twice to improve reliability over Wi-Fi multicast
-    socket
-        .send_to(packet.as_bytes(), multicast_addr)
-        .await
-        .map_err(|e| format!("Failed to send SSDP M-SEARCH packet: {e}"))?;
+    match socket.send_to(packet.as_bytes(), multicast_addr).await {
+        Ok(_) => {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = socket.send_to(packet.as_bytes(), multicast_addr).await;
 
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    let _ = socket.send_to(packet.as_bytes(), multicast_addr).await;
+            let mut buf = [0u8; 4096];
+            let deadline = Instant::now() + Duration::from_millis(2100);
 
-    let mut locations = HashSet::new();
-    let mut buf = [0u8; 4096];
-    let deadline = Instant::now() + Duration::from_millis(2100);
+            loop {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let remaining = deadline - now;
 
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        let remaining = deadline - now;
-
-        match tokio::time::timeout(remaining, socket.recv_from(&mut buf)).await {
-            Ok(Ok((len, _addr))) => {
-                if let Ok(text) = std::str::from_utf8(&buf[..len]) {
-                    // Ensure it is a Sonos / ZonePlayer response or contains a valid location
-                    if let Some(location) = parse_location_header(text) {
-                        locations.insert(location);
+                match tokio::time::timeout(remaining, socket.recv_from(&mut buf)).await {
+                    Ok(Ok((len, _addr))) => {
+                        if let Ok(text) = std::str::from_utf8(&buf[..len]) {
+                            if let Some(location) = parse_location_header(text) {
+                                locations.insert(location);
+                            }
+                        }
                     }
+                    Ok(Err(_)) => break,
+                    Err(_) => break,
                 }
             }
-            Ok(Err(_)) => break,
-            Err(_) => break, // Timeout elapsed
+        }
+        Err(e) => {
+            ssdp_err = Some(format!("Failed to send SSDP M-SEARCH packet: {e}"));
         }
     }
 
-    if locations.is_empty() {
-        return Ok(Vec::new());
+    let mut by_ip: HashMap<String, SonosDevice> = HashMap::new();
+
+    if !locations.is_empty() {
+        let client = Client::builder()
+            .timeout(Duration::from_millis(2500))
+            .build()
+            .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
+
+        let tasks = locations
+            .into_iter()
+            .map(|loc| fetch_device_description(&client, loc));
+
+        for dev in join_all(tasks).await.into_iter().flatten() {
+            by_ip.entry(dev.ip.clone()).or_insert(dev);
+        }
     }
 
-    let client = Client::builder()
-        .timeout(Duration::from_millis(2500))
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
+    // If SSDP multicast failed or returned nothing (e.g. VPN, router IGMP, or macOS Sequoia privacy),
+    // fall back to probing Sonos port 1400 on the local /24 subnet.
+    if by_ip.is_empty() {
+        if let Some(ip) = lan_ipv4 {
+            for dev in fallback_subnet_scan(ip).await {
+                by_ip.entry(dev.ip.clone()).or_insert(dev);
+            }
+        }
+    }
 
-    let tasks = locations
-        .into_iter()
-        .map(|loc| fetch_device_description(&client, loc));
-
-    let results = join_all(tasks).await;
-
-    // Deduplicate by IP address
-    let mut by_ip: HashMap<String, SonosDevice> = HashMap::new();
-    for dev in results.into_iter().flatten() {
-        by_ip.entry(dev.ip.clone()).or_insert(dev);
+    if by_ip.is_empty() {
+        if let Some(err) = ssdp_err {
+            return Err(format!(
+                "{err}. Check macOS Settings → Privacy & Security → Local Network and allow Sonos Controller."
+            ));
+        }
+        return Ok(Vec::new());
     }
 
     let mut devices: Vec<SonosDevice> = by_ip.into_values().collect();

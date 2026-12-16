@@ -64,6 +64,20 @@ export interface YtLyricsResult {
   source: string | null;
 }
 
+export type CookieCheckState =
+  | "valid"
+  | "not_signed_in"
+  | "permission_error"
+  | "not_installed"
+  | "unconfigured"
+  | "error";
+
+export interface YtCookieStatus {
+  browser: string;
+  status: CookieCheckState;
+  message: string;
+}
+
 export type ActiveTab = "youtube" | "liked" | "favorites";
 
 export type RightDrawerMode = "closed" | "queue" | "lyrics";

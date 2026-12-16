@@ -176,6 +176,7 @@ onMounted(async () => {
     // Ignore outside Tauri runtime
   }
 
+  void store.setYtCookiesBrowser(store.ytCookiesBrowser, false);
   void store.discoverDevices();
   void store.fetchRecommendedPlaylists();
 });
@@ -289,13 +290,23 @@ onUnmounted(() => {
             </h2>
           </div>
 
-          <div class="space-y-1.5">
-            <label
-              for="yt-cookie-browser"
-              class="block text-xs font-medium text-zinc-300"
-            >
-              YouTube Premium Browser Cookies
-            </label>
+          <div class="space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <label
+                for="yt-cookie-browser"
+                class="block text-xs font-medium text-zinc-300"
+              >
+                YouTube Premium Browser Cookies
+              </label>
+              <button
+                type="button"
+                :disabled="store.isCheckingCookies"
+                class="text-[11px] font-medium text-amber-400 hover:text-amber-300 transition-colors cursor-pointer disabled:opacity-50"
+                @click="store.checkYtCookiesStatus()"
+              >
+                {{ store.isCheckingCookies ? "Checking…" : "Verify" }}
+              </button>
+            </div>
             <select
               id="yt-cookie-browser"
               :value="store.ytCookiesBrowser"
@@ -306,8 +317,44 @@ onUnmounted(() => {
                 {{ opt.label }}
               </option>
             </select>
-            <p class="text-[11px] text-zinc-500 leading-relaxed">
-              Used for ad-free YouTube Premium streams and syncing your Liked Songs library.
+
+            <!-- Live Cookie Verification Status Badge -->
+            <div
+              v-if="store.ytCookieStatus"
+              role="status"
+              aria-live="polite"
+              class="flex items-start gap-2 px-2.5 py-2 rounded-xl border text-[11px] leading-snug"
+              :class="{
+                'bg-emerald-500/10 border-emerald-500/30 text-emerald-200':
+                  store.ytCookieStatus.status === 'valid',
+                'bg-amber-500/10 border-amber-500/30 text-amber-200':
+                  store.ytCookieStatus.status === 'not_signed_in',
+                'bg-rose-500/10 border-rose-500/30 text-rose-200':
+                  store.ytCookieStatus.status === 'permission_error' ||
+                  store.ytCookieStatus.status === 'error',
+                'bg-zinc-950/70 border-zinc-800 text-zinc-400':
+                  store.ytCookieStatus.status === 'unconfigured' ||
+                  store.ytCookieStatus.status === 'not_installed',
+              }"
+            >
+              <span
+                class="mt-1 w-2 h-2 rounded-full shrink-0"
+                :class="{
+                  'bg-emerald-400': store.ytCookieStatus.status === 'valid',
+                  'bg-amber-400': store.ytCookieStatus.status === 'not_signed_in',
+                  'bg-rose-400':
+                    store.ytCookieStatus.status === 'permission_error' ||
+                    store.ytCookieStatus.status === 'error',
+                  'bg-zinc-500':
+                    store.ytCookieStatus.status === 'unconfigured' ||
+                    store.ytCookieStatus.status === 'not_installed',
+                }"
+                aria-hidden="true"
+              />
+              <span>{{ store.ytCookieStatus.message }}</span>
+            </div>
+            <p v-else class="text-[11px] text-zinc-500 leading-relaxed">
+              Select your signed-in browser and click <strong class="text-zinc-300">Verify</strong> to test YouTube Music cookies.
             </p>
           </div>
 
