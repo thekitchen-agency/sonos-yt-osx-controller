@@ -82,6 +82,32 @@ pub struct YtTrackResult {
     pub playlist_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SonosZoneMember {
+    pub uuid: String,
+    pub ip: String,
+    pub room_name: String,
+    pub is_coordinator: bool,
+    pub volume: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SonosZoneGroup {
+    pub coordinator_uuid: String,
+    pub coordinator_ip: String,
+    pub coordinator_name: String,
+    pub members: Vec<SonosZoneMember>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct YtLyricsResult {
+    pub lyrics: String,
+    pub source: Option<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct SonosControllerState {
     pub active_devices: Vec<SonosDevice>,

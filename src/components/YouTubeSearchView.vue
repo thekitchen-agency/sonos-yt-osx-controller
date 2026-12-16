@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { MOOD_CATEGORIES, useSonosStore } from "../stores/sonos";
 import type { YtTrackResult } from "../types/sonos";
@@ -30,26 +30,15 @@ async function handleOpenCollection(item: YtTrackResult) {
   }
 }
 
-function handleCloseCollection() {
-  if (typeof store.closeCollection === "function") {
-    store.closeCollection();
-  } else {
-    store.selectedCollection = null;
-    store.collectionTracks = [];
-  }
-}
-
-watch(
-  () => store.selectedCollection,
-  (newCol) => {
-    if (newCol && scrollContainerRef.value) {
-      scrollContainerRef.value.scrollTo({ top: 0, behavior: "smooth" });
-    }
-  }
-);
-
 type GroupFilter = "all" | "single" | "album" | "playlist";
 const selectedGroupFilter = ref<GroupFilter>("all");
+const showAllRecommended = ref<boolean>(false);
+
+const displayedRecommended = computed<YtTrackResult[]>(() =>
+  showAllRecommended.value
+    ? store.recommendedPlaylists
+    : store.recommendedPlaylists.slice(0, 4)
+);
 
 const singleTracks = computed<YtTrackResult[]>(() =>
   store.ytResults.filter((t) => !t.category || t.category === "single")
@@ -184,159 +173,139 @@ onMounted(() => {
       </div>
     </div>
 
+    <!-- RECOMMENDED PLAYLISTS & CURATED MIXES -->
+    <section
+      v-if="
+        !store.ytQuery.trim() &&
+        (selectedGroupFilter === 'all' || selectedGroupFilter === 'playlist') &&
+        store.recommendedPlaylists.length > 0
+      "
+      aria-label="Recommended Playlists and Mixes"
+      class="space-y-3"
+    >
+      <div class="flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <span
+            class="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider bg-emerald-500/20 text-emerald-300 border border-emerald-500/30"
+          >
+            For You
+          </span>
+          <h2 class="text-base font-bold tracking-tight text-zinc-100">
+            Recommended Playlists &amp; Mixes
+          </h2>
+        </div>
+
+        <button
+          v-if="store.recommendedPlaylists.length > 4"
+          type="button"
+          class="px-3 py-1 min-h-7 rounded-lg text-xs font-medium text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-emerald-400"
+          @click="showAllRecommended = !showAllRecommended"
+        >
+          {{
+            showAllRecommended
+              ? "Show Fewer"
+              : `Show All (${store.recommendedPlaylists.length})`
+          }}
+        </button>
+      </div>
+
+      <ul role="list" class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <li
+          v-for="mix in displayedRecommended"
+          :key="`rec-mix-${mix.videoId}`"
+          class="group relative flex flex-col rounded-2xl bg-zinc-900/70 hover:bg-zinc-800/80 border border-zinc-800/80 hover:border-emerald-500/40 p-3 transition-all"
+        >
+          <div class="relative aspect-square w-full rounded-xl overflow-hidden bg-zinc-950 mb-3">
+            <button
+              type="button"
+              class="block w-full h-full cursor-pointer focus-visible:outline-2 focus-visible:outline-emerald-400"
+              :aria-label="`Inspect tracks for ${mix.title}`"
+              @click="handleOpenCollection(mix)"
+            >
+              <img
+                v-if="mix.thumbnailUrl"
+                :src="mix.thumbnailUrl"
+                :alt="`Artwork for ${mix.title}`"
+                class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                loading="lazy"
+              />
+            </button>
+
+            <span
+              class="pointer-events-none absolute top-2 left-2 px-2 py-0.5 rounded-md bg-zinc-950/85 border border-zinc-700/70 text-[10px] font-semibold uppercase tracking-wide text-emerald-300"
+            >
+              Mix
+            </span>
+
+            <button
+              type="button"
+              :disabled="!store.selectedIp || store.streamingVideoId === mix.videoId"
+              class="absolute bottom-2 right-2 w-10 h-10 rounded-full bg-amber-500 text-zinc-950 shadow-lg flex items-center justify-center hover:bg-amber-400 hover:scale-105 transition-all cursor-pointer disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-white"
+              :aria-label="`Play ${mix.title} on Sonos`"
+              @click="store.streamYouTubeTrack(mix, false)"
+            >
+              <svg
+                v-if="store.streamingVideoId === mix.videoId"
+                aria-hidden="true"
+                class="w-4 h-4 animate-spin"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.5"
+              >
+                <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+              </svg>
+              <svg
+                v-else
+                aria-hidden="true"
+                class="w-5 h-5 translate-x-0.5"
+                viewBox="0 0 24 24"
+                fill="currentColor"
+              >
+                <path d="M8 5v14l11-7z" />
+              </svg>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            class="text-left text-xs font-semibold text-zinc-100 hover:text-emerald-300 line-clamp-1 cursor-pointer focus-visible:outline-2 focus-visible:outline-emerald-400 rounded"
+            :title="mix.title"
+            @click="handleOpenCollection(mix)"
+          >
+            {{ mix.title }}
+          </button>
+          <div class="flex items-center justify-between gap-1.5 mt-1">
+            <p class="text-[11px] text-zinc-400 truncate">
+              {{ mix.artist }}
+            </p>
+            <button
+              type="button"
+              class="text-[10px] font-medium text-emerald-300 hover:text-emerald-200 px-1.5 py-0.5 min-h-6 rounded bg-emerald-500/10 border border-emerald-500/30 cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-emerald-400"
+              @click="handleOpenCollection(mix)"
+            >
+              Tracks
+            </button>
+          </div>
+        </li>
+      </ul>
+    </section>
+
     <!-- Loading Skeleton State -->
     <div
       v-if="store.isSearchingYt && store.ytResults.length === 0"
-      class="flex-1 flex flex-col items-center justify-center py-16 text-center"
+      class="flex-1 flex flex-col items-center justify-center py-12 text-center"
     >
       <div
         class="w-10 h-10 rounded-full border-2 border-amber-500 border-t-transparent animate-spin mb-3"
         aria-hidden="true"
       />
       <p class="text-sm font-medium text-zinc-200">
-        Searching YouTube Music Singles, Albums & Playlists…
+        Searching YouTube Music Singles, Albums &amp; Playlists…
       </p>
     </div>
 
     <template v-else-if="store.ytResults.length > 0">
-      <!-- ACTIVE ALBUM / PLAYLIST TRACKLIST DRAWER -->
-      <div
-        v-if="store.selectedCollection"
-        class="rounded-2xl bg-zinc-900/90 border border-sky-500/40 shadow-2xl overflow-hidden"
-      >
-        <div
-          class="flex items-center justify-between gap-4 p-4 bg-gradient-to-r from-sky-500/15 via-zinc-900 to-zinc-900 border-b border-zinc-800"
-        >
-          <div class="flex items-center gap-4 min-w-0">
-            <img
-              v-if="store.selectedCollection.thumbnailUrl"
-              :src="store.selectedCollection.thumbnailUrl"
-              :alt="store.selectedCollection.title"
-              class="w-16 h-16 rounded-xl object-cover border border-zinc-700 shadow-md shrink-0"
-            />
-            <div class="min-w-0">
-              <span
-                class="inline-block px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-sky-500/20 text-sky-300 border border-sky-500/30 mb-1"
-              >
-                {{
-                  store.selectedCollection.category === "playlist"
-                    ? "YouTube Music Playlist"
-                    : "Official YouTube Music Album"
-                }}
-              </span>
-              <h3 class="text-base font-bold text-zinc-100 truncate">
-                {{ store.selectedCollection.title }}
-              </h3>
-              <p class="text-xs text-zinc-400 truncate">
-                {{ store.selectedCollection.artist }} ·
-                {{ store.selectedCollection.duration }}
-                <template v-if="store.collectionTracks.length > 0">
-                  · {{ store.collectionTracks.length }} tracks
-                </template>
-              </p>
-            </div>
-          </div>
-
-          <div class="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              :disabled="!store.selectedIp || store.isLoadingCollection"
-              class="inline-flex items-center gap-1.5 px-3.5 py-1.5 min-h-8 rounded-lg text-xs font-semibold bg-amber-500 text-zinc-950 hover:bg-amber-400 transition-colors cursor-pointer disabled:opacity-50"
-              @click="store.streamYouTubeTrack(store.selectedCollection, false)"
-            >
-              <svg aria-hidden="true" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor">
-                <path d="M8 5v14l11-7z" />
-              </svg>
-              <span>Play All</span>
-            </button>
-
-            <button
-              type="button"
-              :disabled="store.isLoadingCollection"
-              class="px-3 py-1.5 min-h-8 rounded-lg text-xs font-medium text-zinc-200 bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 transition-colors cursor-pointer disabled:opacity-50"
-              @click="store.addToQueue(store.selectedCollection)"
-            >
-              + Queue Album
-            </button>
-
-            <button
-              type="button"
-              class="px-2.5 py-1.5 min-h-8 rounded-lg text-xs font-medium text-zinc-400 hover:text-zinc-100 bg-zinc-950/70 hover:bg-zinc-800 border border-zinc-800 transition-colors cursor-pointer"
-              @click="handleCloseCollection"
-            >
-              Close ✕
-            </button>
-          </div>
-        </div>
-
-        <div
-          v-if="store.isLoadingCollection"
-          class="py-8 flex items-center justify-center gap-2.5 text-xs text-zinc-400"
-        >
-          <span
-            class="w-4 h-4 rounded-full border-2 border-sky-400 border-t-transparent animate-spin"
-            aria-hidden="true"
-          />
-          <span>Loading album tracklist from YouTube Music…</span>
-        </div>
-
-        <ul
-          v-else-if="store.collectionTracks.length > 0"
-          role="list"
-          class="divide-y divide-zinc-800/60 max-h-72 overflow-y-auto"
-        >
-          <li
-            v-for="(track, idx) in store.collectionTracks"
-            :key="`col-track-${track.videoId}-${idx}`"
-            class="flex items-center gap-3 px-4 py-2 hover:bg-zinc-800/60 transition-colors"
-            :class="{
-              'bg-amber-500/10': store.currentYtTrack?.videoId === track.videoId,
-            }"
-          >
-            <span class="w-6 text-center text-xs font-mono text-zinc-500 shrink-0">
-              {{ idx + 1 }}
-            </span>
-            <div class="flex-1 min-w-0">
-              <p
-                class="text-xs font-semibold truncate"
-                :class="
-                  store.currentYtTrack?.videoId === track.videoId
-                    ? 'text-amber-300'
-                    : 'text-zinc-100'
-                "
-              >
-                {{ track.title }}
-              </p>
-              <p class="text-[11px] text-zinc-400 truncate">
-                {{ track.artist }}
-              </p>
-            </div>
-            <span class="text-xs font-mono text-zinc-400 shrink-0">
-              {{ track.duration }}
-            </span>
-            <button
-              type="button"
-              class="px-2 py-1 rounded text-[11px] font-medium text-zinc-300 hover:text-zinc-100 bg-zinc-950 border border-zinc-800 cursor-pointer"
-              @click="store.addToQueue(track)"
-            >
-              + Queue
-            </button>
-            <button
-              type="button"
-              :disabled="!store.selectedIp || store.streamingVideoId === track.videoId"
-              class="px-2.5 py-1 rounded text-[11px] font-semibold bg-amber-500 text-zinc-950 hover:bg-amber-400 cursor-pointer disabled:opacity-50"
-              @click="
-                () => {
-                  store.ytQueue = store.collectionTracks.slice(idx + 1);
-                  store.streamYouTubeTrack(track, false);
-                }
-              "
-            >
-              Play
-            </button>
-          </li>
-        </ul>
-      </div>
 
       <!-- 1. SINGLES / SONGS GROUP -->
       <div
@@ -370,70 +339,36 @@ onMounted(() => {
 
         <ul
           role="list"
-          class="divide-y divide-zinc-800/60 rounded-2xl bg-zinc-900/40 border border-zinc-800/80 overflow-hidden"
+          class="divide-y divide-zinc-800/40"
         >
           <li
             v-for="(track, index) in singleTracks"
             :key="`single-${track.videoId}`"
-            class="flex items-center gap-3.5 px-4 py-2.5 hover:bg-zinc-800/60 transition-colors group"
+            class="flex items-center gap-3 px-3 py-2 rounded-xl hover:bg-zinc-900/80 transition-colors group"
             :class="{
               'bg-amber-500/10': store.currentYtTrack?.videoId === track.videoId,
+              'opacity-45': store.getTrackRating(track.videoId) === 'DISLIKE',
             }"
           >
-            <span class="w-6 text-center text-xs font-mono text-zinc-500 shrink-0">
-              {{ index + 1 }}
-            </span>
-
-            <div
-              class="relative w-11 h-11 rounded-lg bg-zinc-950 border border-zinc-800 overflow-hidden shrink-0"
+            <button
+              type="button"
+              :disabled="!store.selectedIp || store.streamingVideoId === track.videoId"
+              class="flex-1 flex items-center gap-3.5 min-w-0 text-left cursor-pointer disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-amber-500 rounded-lg"
+              :aria-label="`Play ${track.title} by ${track.artist}`"
+              @click="store.streamYouTubeTrack(track, true)"
             >
-              <img
-                v-if="track.thumbnailUrl"
-                :src="track.thumbnailUrl"
-                :alt="`Thumbnail for ${track.title}`"
-                class="w-full h-full object-cover"
-              />
-            </div>
-
-            <div class="flex-1 min-w-0">
-              <p
-                class="text-sm font-semibold truncate"
+              <span
+                class="w-6 text-center text-xs font-mono shrink-0"
                 :class="
                   store.currentYtTrack?.videoId === track.videoId
-                    ? 'text-amber-300'
-                    : 'text-zinc-100'
+                    ? 'text-amber-400 font-bold'
+                    : 'text-zinc-500 group-hover:text-zinc-300'
                 "
-              >
-                {{ track.title }}
-              </p>
-              <p class="text-xs text-zinc-400 truncate">
-                {{ track.artist }} · Single
-              </p>
-            </div>
-
-            <span class="text-xs font-mono text-zinc-400 shrink-0">
-              {{ track.duration }}
-            </span>
-
-            <div class="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                class="px-2.5 py-1.5 min-h-8 rounded-lg text-xs font-medium text-zinc-300 hover:text-zinc-100 bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500"
-                @click="store.addToQueue(track)"
-              >
-                + Queue
-              </button>
-
-              <button
-                type="button"
-                :disabled="!store.selectedIp || store.streamingVideoId === track.videoId"
-                class="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-8 rounded-lg text-xs font-semibold bg-amber-500 text-zinc-950 hover:bg-amber-400 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-amber-400"
-                @click="store.streamYouTubeTrack(track, true)"
               >
                 <svg
                   v-if="store.streamingVideoId === track.videoId"
                   aria-hidden="true"
-                  class="w-3.5 h-3.5 animate-spin"
+                  class="w-3.5 h-3.5 animate-spin mx-auto text-amber-400"
                   viewBox="0 0 24 24"
                   fill="none"
                   stroke="currentColor"
@@ -441,18 +376,140 @@ onMounted(() => {
                 >
                   <path d="M21 12a9 9 0 1 1-6.219-8.56" />
                 </svg>
+                <template v-else>
+                  {{
+                    store.currentYtTrack?.videoId === track.videoId
+                      ? "▶"
+                      : index + 1
+                  }}
+                </template>
+              </span>
+
+              <div
+                class="relative w-11 h-11 rounded-lg bg-zinc-900 overflow-hidden shrink-0"
+              >
+                <img
+                  v-if="track.thumbnailUrl"
+                  :src="track.thumbnailUrl"
+                  :alt="`Thumbnail for ${track.title}`"
+                  class="w-full h-full object-cover"
+                  loading="lazy"
+                />
+              </div>
+
+              <div class="flex-1 min-w-0">
+                <p
+                  class="text-sm font-medium truncate"
+                  :class="[
+                    store.currentYtTrack?.videoId === track.videoId
+                      ? 'text-amber-300'
+                      : 'text-zinc-100',
+                    store.getTrackRating(track.videoId) === 'DISLIKE'
+                      ? 'line-through text-zinc-400'
+                      : '',
+                  ]"
+                >
+                  {{ track.title }}
+                </p>
+                <p class="text-xs text-zinc-400 truncate mt-0.5">
+                  {{ track.artist }}
+                </p>
+              </div>
+            </button>
+
+            <div
+              class="flex items-center gap-1 shrink-0 transition-opacity"
+              :class="
+                store.getTrackRating(track.videoId) !== 'NONE'
+                  ? 'opacity-100'
+                  : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+              "
+            >
+              <button
+                type="button"
+                :aria-pressed="store.getTrackRating(track.videoId) === 'LIKE'"
+                :aria-label="`Like ${track.title}`"
+                title="Like"
+                class="p-1.5 min-w-7 min-h-7 rounded-lg transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500"
+                :class="
+                  store.getTrackRating(track.videoId) === 'LIKE'
+                    ? 'bg-amber-500/20 text-amber-300'
+                    : 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800'
+                "
+                @click="store.toggleLikeTrack(track)"
+              >
                 <svg
-                  v-else
                   aria-hidden="true"
                   class="w-3.5 h-3.5"
                   viewBox="0 0 24 24"
-                  fill="currentColor"
+                  :fill="
+                    store.getTrackRating(track.videoId) === 'LIKE'
+                      ? 'currentColor'
+                      : 'none'
+                  "
+                  stroke="currentColor"
+                  stroke-width="2"
                 >
-                  <path d="M8 5v14l11-7z" />
+                  <path
+                    d="M7 10v12M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"
+                  />
                 </svg>
-                <span>Play</span>
+              </button>
+
+              <button
+                type="button"
+                :aria-pressed="store.getTrackRating(track.videoId) === 'DISLIKE'"
+                :aria-label="`Dislike ${track.title}`"
+                title="Dislike & exclude from Autoplay"
+                class="p-1.5 min-w-7 min-h-7 rounded-lg transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-rose-500"
+                :class="
+                  store.getTrackRating(track.videoId) === 'DISLIKE'
+                    ? 'bg-rose-500/20 text-rose-300'
+                    : 'text-zinc-400 hover:text-rose-300 hover:bg-rose-500/15'
+                "
+                @click="store.toggleDislikeTrack(track)"
+              >
+                <svg
+                  aria-hidden="true"
+                  class="w-3.5 h-3.5"
+                  viewBox="0 0 24 24"
+                  :fill="
+                    store.getTrackRating(track.videoId) === 'DISLIKE'
+                      ? 'currentColor'
+                      : 'none'
+                  "
+                  stroke="currentColor"
+                  stroke-width="2"
+                >
+                  <path
+                    d="M17 14V2M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z"
+                  />
+                </svg>
+              </button>
+
+              <button
+                type="button"
+                :aria-label="`Add ${track.title} to queue`"
+                title="Add to Up Next"
+                class="p-1.5 min-w-7 min-h-7 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500"
+                @click="store.addToQueue(track)"
+              >
+                <svg
+                  aria-hidden="true"
+                  class="w-3.5 h-3.5"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                >
+                  <path d="M12 5v14M5 12h14" />
+                </svg>
               </button>
             </div>
+
+            <span class="text-xs font-mono text-zinc-500 w-10 text-right shrink-0">
+              {{ track.duration }}
+            </span>
           </li>
         </ul>
       </div>
@@ -732,7 +789,7 @@ onMounted(() => {
 
     <!-- Empty State -->
     <div
-      v-else
+      v-else-if="store.recommendedPlaylists.length === 0"
       class="flex-1 flex flex-col items-center justify-center text-center py-16 text-zinc-500"
     >
       <p class="text-sm font-medium text-zinc-300 mb-1">

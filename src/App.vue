@@ -2,50 +2,63 @@
 import { onMounted, onUnmounted } from "vue";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import DevicePicker from "./components/DevicePicker.vue";
+import CollectionDetailView from "./components/CollectionDetailView.vue";
 import FavoritesView from "./components/FavoritesView.vue";
-import NowPlaying from "./components/NowPlaying.vue";
+import LikedSongsView from "./components/LikedSongsView.vue";
+import RightDrawer from "./components/RightDrawer.vue";
 import VolumeControl from "./components/VolumeControl.vue";
 import YouTubeSearchView from "./components/YouTubeSearchView.vue";
-import { MOOD_CATEGORIES, useSonosStore } from "./stores/sonos";
-import type { ActiveTab } from "./types/sonos";
+import { useSonosStore } from "./stores/sonos";
+import type { ActiveTab, YtTrackResult } from "./types/sonos";
 
 const store = useSonosStore();
 
 const navItems: { id: ActiveTab; label: string }[] = [
-  { id: "youtube", label: "YouTube Music" },
+  { id: "youtube", label: "Home & Explore" },
+  { id: "liked", label: "Liked Songs" },
   { id: "favorites", label: "Sonos Favorites" },
-  { id: "now-playing", label: "Now Playing Stage" },
 ];
 
 const browserOptions = [
-  { id: "auto", label: "YT Premium: Auto" },
-  { id: "chrome", label: "YT Premium: Chrome" },
-  { id: "safari", label: "YT Premium: Safari" },
-  { id: "arc", label: "YT Premium: Arc" },
-  { id: "brave", label: "YT Premium: Brave" },
-  { id: "firefox", label: "YT Premium: Firefox" },
+  { id: "auto", label: "Auto (Unauthenticated)" },
+  { id: "chrome", label: "Google Chrome" },
+  { id: "safari", label: "Safari" },
+  { id: "arc", label: "Arc Browser" },
+  { id: "brave", label: "Brave" },
+  { id: "firefox", label: "Firefox" },
   { id: "none", label: "No Cookies" },
 ];
 
+function selectNavTab(tab: ActiveTab) {
+  store.closeCollection();
+  store.setActiveTab(tab);
+}
+
+function openMixFromSidebar(mix: YtTrackResult) {
+  store.setActiveTab("youtube");
+  void store.openCollection(mix);
+}
+
 function onSearchInput(event: Event) {
   const target = event.target as HTMLInputElement;
+  store.closeCollection();
   store.searchYouTubeDebounced(target.value);
 }
 
 function onSearchKeydown(event: KeyboardEvent) {
   if (event.key === "Enter") {
     event.preventDefault();
-    // IME-safe Enter check per modern-web-guidance `ime-safe-enter-submit`
     if (event.isComposing || event.keyCode === 229) {
       return;
     }
+    store.closeCollection();
     void store.searchYouTubeImmediate();
   }
 }
 
 function onSearchSubmit(event: Event) {
   event.preventDefault();
+  store.closeCollection();
   void store.searchYouTubeImmediate();
 }
 
@@ -54,37 +67,13 @@ function onBrowserChange(event: Event) {
   void store.setYtCookiesBrowser(target.value);
 }
 
-function handleToggleAutoplay() {
-  if (typeof store.toggleAutoplay === "function") {
-    store.toggleAutoplay();
-  } else {
-    store.autoplayEnabled = !store.autoplayEnabled;
-  }
-}
-
-function handleFetchRadio() {
-  if (
-    store.currentYtTrack &&
-    typeof store.ensureAutoplayRecommendations === "function"
-  ) {
-    void store.ensureAutoplayRecommendations(store.currentYtTrack.videoId);
-  }
-}
-
-function handleCloseCollection() {
-  if (typeof store.closeCollection === "function") {
-    store.closeCollection();
-  } else {
-    store.selectedCollection = null;
-    store.collectionTracks = [];
-  }
-}
-
 let unlistenMediaKey: UnlistenFn | null = null;
+let unlistenTrayAction: UnlistenFn | null = null;
 
 function handleMediaAction(action: string) {
   switch (action) {
     case "toggle":
+    case "toggle-play-pause":
       void store.togglePlayPause();
       break;
     case "play":
@@ -104,6 +93,24 @@ function handleMediaAction(action: string) {
       void store.previousTrack();
       break;
   }
+}
+
+function handleTrayAction(payload: string) {
+  if (payload.startsWith("vol:")) {
+    const vol = Number.parseInt(payload.slice(4), 10);
+    if (!Number.isNaN(vol)) {
+      store.setVolumeDebounced(vol);
+    }
+    return;
+  }
+  if (payload.startsWith("room:")) {
+    const ip = payload.slice(5);
+    if (ip) {
+      void store.selectDevice(ip);
+    }
+    return;
+  }
+  handleMediaAction(payload);
 }
 
 function onGlobalKeydown(event: KeyboardEvent) {
@@ -130,8 +137,6 @@ function onGlobalKeydown(event: KeyboardEvent) {
     void store.previousTrack();
     return;
   }
-
-  // Spacebar toggles play/pause when not focused inside a form control or button
   if (!isTyping && tag !== "button" && event.code === "Space") {
     event.preventDefault();
     void store.togglePlayPause();
@@ -149,7 +154,6 @@ onMounted(async () => {
 
   window.addEventListener("keydown", onGlobalKeydown);
 
-  // Register Web MediaSession handlers as secondary fallback
   if ("mediaSession" in navigator) {
     navigator.mediaSession.setActionHandler("play", () => handleMediaAction("play"));
     navigator.mediaSession.setActionHandler("pause", () => handleMediaAction("pause"));
@@ -161,16 +165,19 @@ onMounted(async () => {
     );
   }
 
-  // Listen to native macOS MPRemoteCommandCenter events from Rust (`souvlaki`)
   try {
     unlistenMediaKey = await listen<string>("sonos-media-key", (event) => {
       handleMediaAction(event.payload);
+    });
+    unlistenTrayAction = await listen<string>("sonos-tray-action", (event) => {
+      handleTrayAction(event.payload);
     });
   } catch {
     // Ignore outside Tauri runtime
   }
 
   void store.discoverDevices();
+  void store.fetchRecommendedPlaylists();
 });
 
 onUnmounted(() => {
@@ -178,6 +185,10 @@ onUnmounted(() => {
   if (unlistenMediaKey) {
     unlistenMediaKey();
     unlistenMediaKey = null;
+  }
+  if (unlistenTrayAction) {
+    unlistenTrayAction();
+    unlistenTrayAction = null;
   }
   store.stopPolling();
 });
@@ -187,30 +198,30 @@ onUnmounted(() => {
   <div
     class="w-full h-screen flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden select-none"
   >
-    <!-- Top Desktop Header Bar (with macOS Titlebar Drag Region & Global Search) -->
+    <!-- Minimal Top Header Bar (macOS Titlebar Drag Region + Centered Search + Settings Popover) -->
     <header
       data-tauri-drag-region
-      class="h-14 px-5 pl-22 flex items-center justify-between gap-6 border-b border-zinc-800/80 bg-zinc-950/95 shrink-0"
+      class="h-14 px-5 pl-22 flex items-center justify-between gap-6 border-b border-zinc-800/60 bg-zinc-950/95 shrink-0"
     >
-      <!-- App Title -->
-      <div data-tauri-drag-region class="flex items-center gap-2.5 shrink-0">
-        <div
-          class="w-7 h-7 rounded-lg bg-amber-500 text-zinc-950 flex items-center justify-center font-bold text-xs shadow-sm"
+      <!-- Subtle Brand Mark -->
+      <div data-tauri-drag-region class="flex items-center gap-2 shrink-0">
+        <span
+          class="w-6 h-6 rounded-lg bg-gradient-to-br from-amber-400 to-orange-500 text-zinc-950 flex items-center justify-center font-bold text-[11px] shadow-sm"
           aria-hidden="true"
         >
           ▶
-        </div>
+        </span>
         <h1
           data-tauri-drag-region
-          class="text-sm font-bold tracking-tight text-zinc-100"
+          class="text-xs font-semibold tracking-tight text-zinc-200"
         >
-          YouTube Music <span class="text-amber-400 font-normal">×</span> Sonos
+          Sonos Controller
         </h1>
       </div>
 
-      <!-- Global YouTube Music Search Form -->
+      <!-- Centered Global Search -->
       <form
-        class="flex-1 max-w-xl flex items-center gap-2"
+        class="flex-1 max-w-lg flex items-center"
         @submit="onSearchSubmit"
       >
         <label for="yt-search-input" class="visually-hidden">
@@ -219,7 +230,7 @@ onUnmounted(() => {
         <div class="relative flex-1">
           <svg
             aria-hidden="true"
-            class="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-zinc-400"
+            class="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-500"
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
@@ -232,36 +243,101 @@ onUnmounted(() => {
             id="yt-search-input"
             type="search"
             :value="store.ytQuery"
-            placeholder="Search songs, artists, albums on YouTube Music…"
-            class="w-full rounded-full bg-zinc-900 border border-zinc-800 pl-10 pr-4 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus-visible:outline-2 focus-visible:outline-amber-500 focus-visible:outline-offset-1"
+            placeholder="Search songs, artists, albums, playlists…"
+            class="w-full rounded-full bg-zinc-900/90 border border-zinc-800/80 pl-9 pr-4 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 hover:border-zinc-700 focus-visible:outline-2 focus-visible:outline-amber-500 focus-visible:outline-offset-1 transition-colors"
             @input="onSearchInput"
             @keydown="onSearchKeydown"
           />
         </div>
-        <button
-          type="submit"
-          :disabled="store.isSearchingYt || !store.ytQuery.trim()"
-          class="px-4 py-1.5 min-h-8 rounded-full text-xs font-semibold bg-amber-500 text-zinc-950 hover:bg-amber-400 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-amber-400 focus-visible:outline-offset-2"
-        >
-          {{ store.isSearchingYt ? "Searching…" : "Search" }}
-        </button>
       </form>
 
-      <!-- Right Header Controls: YT Premium Session & Active Speaker -->
-      <div class="flex items-center gap-3 shrink-0">
-        <label for="yt-cookie-browser" class="visually-hidden">
-          YouTube Premium Browser Session
-        </label>
-        <select
-          id="yt-cookie-browser"
-          :value="store.ytCookiesBrowser"
-          class="bg-zinc-900 text-amber-300 border border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500"
-          @change="onBrowserChange"
+      <!-- Settings Popover Trigger -->
+      <div class="relative shrink-0">
+        <button
+          type="button"
+          popovertarget="app-settings-popover"
+          aria-label="Open settings"
+          title="Settings"
+          class="p-2 min-w-8 min-h-8 rounded-full text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900 border border-transparent hover:border-zinc-800 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500"
         >
-          <option v-for="opt in browserOptions" :key="opt.id" :value="opt.id">
-            {{ opt.label }}
-          </option>
-        </select>
+          <svg
+            aria-hidden="true"
+            class="w-4 h-4"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <circle cx="12" cy="12" r="3" />
+            <path
+              d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"
+            />
+          </svg>
+        </button>
+
+        <!-- Native Top-Layer Settings Popover -->
+        <div
+          id="app-settings-popover"
+          popover="auto"
+          class="m-0 fixed top-15 right-5 left-auto bottom-auto w-76 rounded-2xl bg-zinc-900/98 text-zinc-100 border border-zinc-700/80 shadow-2xl p-4 space-y-4 backdrop-blur-xl"
+        >
+          <div class="pb-2 border-b border-zinc-800">
+            <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+              Controller Settings
+            </h2>
+          </div>
+
+          <div class="space-y-1.5">
+            <label
+              for="yt-cookie-browser"
+              class="block text-xs font-medium text-zinc-300"
+            >
+              YouTube Premium Browser Cookies
+            </label>
+            <select
+              id="yt-cookie-browser"
+              :value="store.ytCookiesBrowser"
+              class="w-full bg-zinc-950 text-zinc-100 border border-zinc-800 rounded-xl px-3 py-2 text-xs font-medium cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500"
+              @change="onBrowserChange"
+            >
+              <option v-for="opt in browserOptions" :key="opt.id" :value="opt.id">
+                {{ opt.label }}
+              </option>
+            </select>
+            <p class="text-[11px] text-zinc-500 leading-relaxed">
+              Used for ad-free YouTube Premium streams and syncing your Liked Songs library.
+            </p>
+          </div>
+
+          <div class="flex flex-col gap-2 pt-2 border-t border-zinc-800">
+            <button
+              type="button"
+              :disabled="store.isDiscovering"
+              class="w-full px-3 py-2 min-h-8 rounded-xl text-xs font-medium text-zinc-200 bg-zinc-800 hover:bg-zinc-700 transition-colors cursor-pointer disabled:opacity-50"
+              @click="store.discoverDevices()"
+            >
+              {{
+                store.isDiscovering
+                  ? "Scanning local network…"
+                  : "Rescan Sonos Speakers"
+              }}
+            </button>
+            <button
+              type="button"
+              :disabled="store.isSyncingLikes"
+              class="w-full px-3 py-2 min-h-8 rounded-xl text-xs font-medium text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 transition-colors cursor-pointer disabled:opacity-50"
+              @click="store.syncYouTubeLikedMusic()"
+            >
+              {{
+                store.isSyncingLikes
+                  ? "Syncing YouTube Likes…"
+                  : "Sync YouTube Music Likes"
+              }}
+            </button>
+          </div>
+        </div>
       </div>
     </header>
 
@@ -283,308 +359,130 @@ onUnmounted(() => {
       </button>
     </div>
 
-    <!-- 3-Column Desktop Workspace -->
+    <!-- Clean 2-Column Workspace + Collapsible Right Drawer (Queue / Lyrics) -->
     <div class="flex-1 flex min-h-0 overflow-hidden">
-      <!-- Left Sidebar: Navigation, Moods & Sonos Speaker Zones -->
+      <!-- Left Sidebar: Pure Music Navigation & Recommended Mixes -->
       <aside
-        aria-label="Sidebar navigation and speaker zones"
-        class="w-64 border-r border-zinc-800/80 bg-zinc-950/60 p-4 flex flex-col justify-between gap-4 overflow-y-auto shrink-0"
+        aria-label="Library and recommended mixes"
+        class="w-60 border-r border-zinc-800/60 bg-zinc-950/70 p-4 flex flex-col gap-6 overflow-y-auto shrink-0"
       >
-        <div class="space-y-5">
-          <!-- Primary View Switcher -->
-          <nav aria-label="Primary views" class="space-y-1">
-            <p
-              class="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500"
-            >
-              Library & Browse
-            </p>
-            <button
-              v-for="item in navItems"
-              :key="item.id"
-              type="button"
-              :aria-pressed="store.activeTab === item.id"
-              class="w-full flex items-center justify-between px-3 py-2 min-h-9 rounded-xl text-xs font-semibold transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500"
-              :class="
-                store.activeTab === item.id
-                  ? 'bg-amber-500 text-zinc-950 shadow-sm'
-                  : 'text-zinc-300 hover:bg-zinc-900 hover:text-zinc-100'
-              "
-              @click="store.setActiveTab(item.id)"
-            >
-              <span>{{ item.label }}</span>
-            </button>
-          </nav>
-
-          <!-- Quick Mood Stations -->
-          <div class="space-y-1">
-            <p
-              class="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500"
-            >
-              Quick Mixes
-            </p>
-            <div class="grid grid-cols-2 gap-1.5">
-              <button
-                v-for="mood in MOOD_CATEGORIES"
-                :key="mood.id"
-                type="button"
-                class="px-2.5 py-1.5 rounded-lg text-[11px] font-medium text-left truncate transition-colors cursor-pointer"
-                :class="
-                  store.activeMoodId === mood.id && store.activeTab === 'youtube'
-                    ? 'bg-zinc-800 text-amber-300 border border-zinc-700'
-                    : 'bg-zinc-900/60 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200 border border-zinc-800/60'
-                "
-                @click="store.selectMoodCategory(mood.id)"
-              >
-                {{ mood.label }}
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <!-- Sonos Speaker Zone Selector -->
-        <div class="pt-3 border-t border-zinc-800/80">
-          <DevicePicker />
-        </div>
-      </aside>
-
-      <!-- Center Main Content Area -->
-      <main class="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden bg-zinc-950">
-        <YouTubeSearchView v-if="store.activeTab === 'youtube'" />
-        <FavoritesView v-else-if="store.activeTab === 'favorites'" />
-        <NowPlaying v-else />
-      </main>
-
-      <!-- Right Sidebar: Album Tracklist & Up Next / Autoplay Queue (Always Visible) -->
-      <aside
-        aria-label="Album Tracklist and Up Next Queue"
-        class="w-80 border-l border-zinc-800/80 bg-zinc-950/75 p-4 flex flex-col gap-3 min-h-0 shrink-0"
-      >
-        <!-- Autoplay Radio Switch Card -->
-        <div
-          class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-zinc-900/80 border border-zinc-800/90 shrink-0"
-        >
-          <div class="min-w-0">
-            <div class="flex items-center gap-1.5">
-              <span class="text-xs font-semibold text-zinc-100">Autoplay Radio</span>
-              <span
-                class="px-1.5 py-0.2 rounded text-[9px] font-bold uppercase tracking-wider"
-                :class="
-                  store.autoplayEnabled
-                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                    : 'bg-zinc-800 text-zinc-400'
-                "
-              >
-                {{ store.autoplayEnabled ? "ON" : "OFF" }}
-              </span>
-            </div>
-            <p class="text-[10px] text-zinc-400 truncate">
-              {{
-                store.isFetchingAutoplay
-                  ? "Finding matching YouTube Music tracks…"
-                  : "Auto-queues matching songs next"
-              }}
-            </p>
-          </div>
-
+        <!-- Primary Navigation -->
+        <nav aria-label="Primary" class="space-y-1">
+          <p
+            class="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500"
+          >
+            Library
+          </p>
           <button
+            v-for="item in navItems"
+            :key="item.id"
             type="button"
-            role="switch"
-            :aria-checked="store.autoplayEnabled !== false"
-            aria-label="Toggle Autoplay Radio"
-            class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus-visible:outline-2 focus-visible:outline-amber-500"
-            :class="store.autoplayEnabled !== false ? 'bg-amber-500' : 'bg-zinc-700'"
-            @click="handleToggleAutoplay"
+            :aria-pressed="store.activeTab === item.id && !store.selectedCollection"
+            class="w-full flex items-center justify-between px-3 py-2 min-h-9 rounded-xl text-xs font-medium transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500"
+            :class="
+              store.activeTab === item.id && !store.selectedCollection
+                ? 'bg-zinc-800/90 text-amber-400 font-semibold'
+                : 'text-zinc-300 hover:bg-zinc-900 hover:text-zinc-100'
+            "
+            @click="selectNavTab(item.id)"
           >
+            <span>{{ item.label }}</span>
             <span
-              aria-hidden="true"
-              class="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-zinc-950 shadow ring-0 transition duration-200 ease-in-out"
-              :class="store.autoplayEnabled !== false ? 'translate-x-5' : 'translate-x-0'"
-            />
+              v-if="item.id === 'liked' && store.likedTracks.length > 0"
+              class="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-zinc-900 text-zinc-400"
+            >
+              {{ store.likedTracks.length }}
+            </span>
           </button>
-        </div>
+        </nav>
 
-        <!-- Active Album / Playlist Tracklist Section (Shown whenever an Album/Playlist is active) -->
-        <div
-          v-if="store.selectedCollection"
-          class="flex flex-col min-h-0 max-h-[54%] rounded-xl bg-zinc-900/60 border border-sky-500/35 overflow-hidden shrink-0"
-        >
-          <div
-            class="flex items-center justify-between gap-2 px-3 py-2 bg-sky-500/10 border-b border-zinc-800/80 shrink-0"
-          >
-            <div class="flex items-center gap-2 min-w-0">
-              <img
-                v-if="store.selectedCollection.thumbnailUrl"
-                :src="store.selectedCollection.thumbnailUrl"
-                :alt="store.selectedCollection.title"
-                class="w-8 h-8 rounded-lg object-cover shrink-0 border border-zinc-700"
-              />
-              <div class="min-w-0">
-                <p class="text-[10px] font-bold uppercase tracking-wider text-sky-300">
-                  Album Tracklist ({{ store.collectionTracks.length }})
-                </p>
-                <p class="text-xs font-semibold text-zinc-100 truncate">
-                  {{ store.selectedCollection.title }}
-                </p>
-              </div>
-            </div>
+        <!-- Recommended Mixes -->
+        <div class="space-y-2 flex-1 min-h-0 flex flex-col">
+          <div class="flex items-center justify-between px-2.5">
+            <p
+              class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500"
+            >
+              Recommended Mixes
+            </p>
             <button
               type="button"
-              class="text-zinc-400 hover:text-zinc-100 text-xs px-1.5 py-0.5 rounded bg-zinc-950/60 cursor-pointer shrink-0"
-              aria-label="Close album tracklist"
-              @click="handleCloseCollection"
+              :disabled="store.isLoadingRecommended"
+              class="text-[10px] font-medium text-zinc-500 hover:text-amber-400 transition-colors cursor-pointer disabled:opacity-50"
+              aria-label="Refresh recommended mixes"
+              @click="store.fetchRecommendedPlaylists()"
             >
-              ✕
+              {{ store.isLoadingRecommended ? "…" : "Refresh" }}
             </button>
           </div>
 
           <div
-            v-if="store.isLoadingCollection"
-            class="py-6 text-center text-xs text-zinc-400"
+            v-if="store.isLoadingRecommended && store.recommendedPlaylists.length === 0"
+            class="px-2.5 py-3 text-[11px] text-zinc-500"
           >
-            Loading album tracks…
+            Loading mixes…
           </div>
 
           <ul
-            v-else-if="store.collectionTracks.length > 0"
+            v-else-if="store.recommendedPlaylists.length > 0"
             role="list"
-            class="flex-1 overflow-y-auto divide-y divide-zinc-800/50 min-h-0"
+            aria-label="Recommended YouTube Music mixes"
+            class="space-y-0.5 overflow-y-auto"
           >
             <li
-              v-for="(track, idx) in store.collectionTracks"
-              :key="`side-alb-${track.videoId}-${idx}`"
-              class="flex items-center gap-2 px-2.5 py-1.5 hover:bg-zinc-800/70 transition-colors"
-              :class="{
-                'bg-amber-500/15': store.currentYtTrack?.videoId === track.videoId,
-              }"
+              v-for="mix in store.recommendedPlaylists.slice(0, 8)"
+              :key="`side-mix-${mix.videoId}`"
             >
-              <span
-                class="w-5 text-center text-[11px] font-mono shrink-0"
+              <button
+                type="button"
+                class="w-full flex items-center gap-2.5 px-2 py-1.5 rounded-xl text-left transition-colors cursor-pointer hover:bg-zinc-900/90 focus-visible:outline-2 focus-visible:outline-amber-500"
                 :class="
-                  store.currentYtTrack?.videoId === track.videoId
-                    ? 'text-amber-400 font-bold'
-                    : 'text-zinc-500'
+                  store.selectedCollection?.videoId === mix.videoId
+                    ? 'bg-zinc-900 text-amber-300'
+                    : 'text-zinc-300'
                 "
-              >
-                {{
-                  store.currentYtTrack?.videoId === track.videoId
-                    ? "▶"
-                    : idx + 1
-                }}
-              </span>
-              <button
-                type="button"
-                class="flex-1 min-w-0 text-left cursor-pointer"
-                @click="
-                  () => {
-                    store.ytQueue = store.collectionTracks.slice(idx + 1);
-                    store.streamYouTubeTrack(track, false);
-                  }
-                "
-              >
-                <p
-                  class="text-xs font-medium truncate"
-                  :class="
-                    store.currentYtTrack?.videoId === track.videoId
-                      ? 'text-amber-300 font-semibold'
-                      : 'text-zinc-200'
-                  "
-                >
-                  {{ track.title }}
-                </p>
-              </button>
-              <span class="text-[10px] font-mono text-zinc-400 shrink-0">
-                {{ track.duration }}
-              </span>
-            </li>
-          </ul>
-        </div>
-
-        <!-- Up Next & Autoplay Queue Section -->
-        <div class="flex-1 flex flex-col min-h-0">
-          <div class="flex items-center justify-between mb-2 shrink-0">
-            <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-              Up Next ({{ store.ytQueue.length }})
-            </h2>
-            <div class="flex items-center gap-2">
-              <button
-                v-if="store.currentYtTrack && store.autoplayEnabled !== false"
-                type="button"
-                class="text-[11px] text-amber-300 hover:text-amber-200 cursor-pointer"
-                @click="handleFetchRadio"
-              >
-                + Radio
-              </button>
-              <button
-                v-if="store.ytQueue.length > 0"
-                type="button"
-                class="text-[11px] text-zinc-400 hover:text-rose-300 cursor-pointer"
-                @click="store.clearQueue()"
-              >
-                Clear
-              </button>
-            </div>
-          </div>
-
-          <ul
-            v-if="store.ytQueue.length > 0"
-            role="list"
-            class="flex-1 overflow-y-auto space-y-1.5 pr-0.5 min-h-0"
-          >
-            <li
-              v-for="(item, idx) in store.ytQueue"
-              :key="`q-${item.videoId}-${idx}`"
-              class="flex items-center gap-2.5 p-2 rounded-xl bg-zinc-900/60 hover:bg-zinc-800/70 border border-zinc-800/70 group"
-            >
-              <button
-                type="button"
-                class="flex-1 flex items-center gap-2.5 text-left min-w-0 cursor-pointer"
-                @click="
-                  () => {
-                    store.removeFromQueue(idx);
-                    store.streamYouTubeTrack(item, false);
-                  }
-                "
+                @click="openMixFromSidebar(mix)"
               >
                 <img
-                  v-if="item.thumbnailUrl"
-                  :src="item.thumbnailUrl"
-                  :alt="`Thumbnail for ${item.title}`"
-                  class="w-9 h-9 rounded-md object-cover shrink-0 bg-zinc-950"
+                  v-if="mix.thumbnailUrl"
+                  :src="mix.thumbnailUrl"
+                  :alt="`${mix.title} artwork`"
+                  class="w-8 h-8 rounded-lg object-cover shrink-0 bg-zinc-900"
+                  loading="lazy"
                 />
+                <div
+                  v-else
+                  class="w-8 h-8 rounded-lg bg-zinc-900 flex items-center justify-center text-xs text-zinc-500 shrink-0"
+                  aria-hidden="true"
+                >
+                  ♫
+                </div>
                 <div class="min-w-0 flex-1">
-                  <p class="text-xs font-medium text-zinc-200 truncate">
-                    {{ item.title }}
+                  <p class="text-xs font-medium truncate">
+                    {{ mix.title }}
                   </p>
-                  <p class="text-[10px] text-zinc-400 truncate">
-                    {{ item.artist }}
+                  <p class="text-[10px] text-zinc-500 truncate">
+                    {{ mix.artist }}
                   </p>
                 </div>
               </button>
-              <button
-                type="button"
-                class="text-zinc-500 hover:text-rose-400 text-xs px-1 cursor-pointer"
-                :aria-label="`Remove ${item.title} from queue`"
-                @click="store.removeFromQueue(idx)"
-              >
-                ✕
-              </button>
             </li>
           </ul>
-
-          <div
-            v-else
-            class="flex-1 flex flex-col items-center justify-center text-center px-3 text-zinc-500"
-          >
-            <p class="text-xs font-medium text-zinc-400 mb-1">Queue is Empty</p>
-            <p class="text-[11px] text-zinc-500">
-              Play any song or album — with Autoplay ON, matching YouTube Music tracks are queued automatically.
-            </p>
-          </div>
         </div>
       </aside>
+
+      <!-- Center Main Stage (Dedicated Album/Playlist View or Active Tab) -->
+      <main class="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden bg-zinc-950">
+        <CollectionDetailView v-if="store.selectedCollection" />
+        <YouTubeSearchView v-else-if="store.activeTab === 'youtube'" />
+        <LikedSongsView v-else-if="store.activeTab === 'liked'" />
+        <FavoritesView v-else />
+      </main>
+
+      <!-- Collapsible Right Drawer (Queue / Autoplay & Lyrics) -->
+      <RightDrawer />
     </div>
 
-    <!-- Full-Width Bottom Player Bar -->
+    <!-- Bottom Player Dock (Single Source of Truth: Now Playing, Transport, Queue/Lyrics, Rooms & Volume) -->
     <VolumeControl />
   </div>
 </template>

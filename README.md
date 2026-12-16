@@ -6,30 +6,28 @@ A native macOS desktop application built with **Tauri v2 (Rust)** and **Vue 3 + 
 
 ## ✨ Key Features
 
-- **Authentic YouTube Music Search (`WEB_REMIX` InnerTube API)**
-  - Search YouTube Music directly with results grouped into **Singles & Songs**, **Official Studio Albums**, and **Community Playlists**.
-  - Infinite multi-page browsing powered by YouTube Music continuation tokens (`+ Load More` or scroll-to-load).
-  - High-resolution `544×544` album artwork and quick mood/genre station chips (*Top Tracks*, *Chill & Lo-Fi*, *Deep Focus*, *Indie & Alt*, *Electronic*, *Jazz Lounge*, *Rock Classics*, *R&B & Soul*).
-- **Full Album & Playlist Tracklist Browsing**
-  - Click any Album or Playlist to inspect its complete tracklist in both the center **Album Tracklist Drawer** and the persistent right-hand **Album Tracklist Sidebar**.
-  - Play an entire album in order or jump to any individual song inside the release.
-- **Autoplay Radio (`RDAMVM` Automix Engine)**
-  - Automatically queues matching YouTube Music songs when your **Up Next** queue runs low and advances to the next track when the current song finishes on Sonos.
-  - Toggle **Autoplay Radio (`ON` / `OFF`)** or pull fresh recommendations at any time with `+ Radio`.
-- **Zero-Config Local Audio Stream Proxy (`Axum` + `yt-dlp` + `ffmpeg`)**
-  - Spins up a lightweight background HTTP server bound to your Mac's LAN IP (`0.0.0.0:0`).
-  - Pre-resolves and caches direct YouTube Music audio URLs via `yt-dlp` and transcodes in real time to `192kbps` `audio/mpeg` (`.mp3`) via `ffmpeg` so Sonos hardware decoders play every stream reliably without UPnP `701` errors.
-- **Interactive Scrub Bar & Instant Seeking**
-  - Live 1-second progress clock and draggable `<input type="range">` scrub bar in both the bottom player dock and the **Now Playing Stage**.
-  - Supports instant HTTP input seeking (`?start=<seconds>` → `ffmpeg -ss`) for YouTube Music streams as well as native UPnP `AVTransport:1#Seek` (`REL_TIME`) for Sonos Favorites.
-- **YouTube Premium Session Support**
-  - Optional browser cookie selector (*Auto*, *Chrome*, *Safari*, *Arc*, *Brave*, *Firefox*, *None*) passed to `yt-dlp --cookies-from-browser` for ad-free YouTube Premium streams.
-- **Native Sonos UPnP/SOAP & Sonos Favorites (`FV:2`)**
-  - Zero-config **SSDP multicast discovery** (`239.255.255.250:1900`) finds all Sonos speakers and room zones on your LAN.
-  - Browse and one-click play your saved **Sonos Favorites** via `ContentDirectory:1#Browse`.
-  - Automatic standalone coordinator recovery (`BecomeCoordinatorOfStandaloneGroup`) when addressing grouped speakers.
-- **macOS Hardware Media Keys (Logitech & Apple Keyboards)**
-  - Native macOS `MPRemoteCommandCenter` and `MPNowPlayingInfoCenter` integration via `souvlaki`, plus Web `MediaSession` and keyboard shortcuts (`MediaPlayPause`, `MediaTrackNext`, `MediaTrackPrevious`, `Space`).
+- **Authentic YouTube Music Search & Discovery (`WEB_REMIX` InnerTube API)**
+  - Search YouTube Music directly with results grouped into **Singles & Songs**, **Official Studio Albums**, and **Featured + Community Playlists**.
+  - **Recommended Mixes** shelf and sidebar quick-access powered by YouTube Music's `FEmusic_home` feed.
+  - Infinite multi-page browsing powered by YouTube Music continuation tokens (`+ Load More` or scroll-to-load), high-resolution `544×544` artwork, and mood/genre filter chips.
+- **Dedicated Album & Playlist Views + Hover Row Actions**
+  - Click any Album, Playlist, or Recommended Mix to open a full-page detail view with ambient artwork color wash, **Play All**, and click-to-play tracks with hover-revealed actions.
+- **Like (`👍`) / Dislike (`👎`) Controls & Personal Liked Songs (`LM`)**
+  - Like tracks from search results, album views, or the bottom dock to save them into **Liked Songs**, or sync your YouTube Music `LM` library via browser cookies.
+  - Disliking a playing track immediately skips it on Sonos and permanently excludes it from **Autoplay Radio** and queues.
+- **Collapsible Queue / Autoplay Radio & Lyrics Drawer**
+  - Toggle the right-hand drawer from the bottom player dock between **Up Next / Autoplay Radio** (`RDAMVM` Automix engine with automatic track advancement and failed-track recovery) and **Lyrics** (fetched directly from YouTube Music's `MPLYt_...` lyrics tab).
+- **Sonos Multi-Room Grouping & Per-Room Volume**
+  - Zero-config **SSDP multicast discovery** (`239.255.255.250:1900`) and UPnP `ZoneGroupTopology` support.
+  - Compact **Rooms** pill in the bottom dock opens a native top-layer popover to switch rooms, group/ungroup multiple speakers (`x-rincon:`), and adjust per-room volume sliders.
+  - Browse and one-click play your saved **Sonos Favorites** (`FV:2`).
+- **macOS Menu Bar Mini-Player & Hardware Media Keys**
+  - Native macOS menu bar tray dropdown showing the active track, Play/Pause, Next, Previous, Volume presets (`20%`–`80%`), Room switcher, and Open/Quit.
+  - Closing the main window hides it to the menu bar so playback & Autoplay keep running.
+  - Global macOS `MPRemoteCommandCenter` / `MPNowPlayingInfoCenter` integration via `souvlaki` for Logitech and Apple keyboard media keys.
+- **Resilient Local Audio Stream Proxy (`Axum` + `yt-dlp` + `ffmpeg`)**
+  - Pre-resolves direct YouTube Music audio URLs with matching `http_headers` (`15m` TTL cache) via `yt-dlp -j` and transcodes in real time to `192kbps` MP3 via `ffmpeg` with first-byte verification, automatic `403` refresh retry, `kill_on_drop` process cleanup, and `?start=<seconds>` scrubbing.
+  - Optional YouTube Premium browser cookie selection inside the top-bar **Settings** popover.
 
 ---
 
@@ -38,24 +36,26 @@ A native macOS desktop application built with **Tauri v2 (Rust)** and **Vue 3 + 
 ```mermaid
 flowchart LR
   subgraph macOS["macOS Desktop App (Tauri v2)"]
-    UI["Vue 3 + Pinia UI\n(Search, Album Tracklist, Scrub Bar)"]
+    UI["Vue 3 + Pinia UI\n(Explore, Album View, Queue/Lyrics, Rooms)"]
+    TRAY["macOS Menu Bar Tray\n(tray.rs)"]
     CMD["Tauri Commands\n(commands.rs)"]
-    YTM["YouTube Music InnerTube\n(WEB_REMIX Search & Radio)"]
-    PROXY["Axum Local HTTP Proxy\n(GET /stream/:id.mp3?start=s)"]
-    SOAP["Sonos SSDP & SOAP Client\n(AVTransport / RenderingControl)"]
+    YTM["YouTube Music InnerTube\n(Search, Home Mixes, Radio, Lyrics)"]
+    PROXY["Axum Local HTTP Proxy\n(GET /stream/:id.mp3?start=s&t=ts)"]
+    SOAP["Sonos SSDP & SOAP Client\n(AVTransport, RenderingControl, ZoneGroupTopology)"]
     KEYS["macOS Media Keys\n(souvlaki MPRemoteCommandCenter)"]
   end
 
-  YT["YouTube Music CDN\n(yt-dlp + ffmpeg 192k MP3)"]
-  SONOS["Sonos Speaker\n(Port 1400 UPnP/SOAP)"]
+  YT["YouTube Music CDN\n(yt-dlp -j + ffmpeg 192k MP3)"]
+  SONOS["Sonos Speakers\n(Port 1400 UPnP/SOAP)"]
 
   UI <--> CMD
+  TRAY <--> UI
   KEYS --> UI
   CMD --> YTM
   CMD --> SOAP
-  SOAP -- "SetAVTransportURI + Play" --> SONOS
+  SOAP -- "SetAVTransportURI / Group / Volume" --> SONOS
   SONOS -- "HTTP GET /stream/:id.mp3" --> PROXY
-  PROXY -- "yt-dlp -g & ffmpeg -ss" --> YT
+  PROXY -- "yt-dlp headers & ffmpeg -ss" --> YT
 ```
 
 ---
@@ -64,32 +64,36 @@ flowchart LR
 
 ```text
 SonosController/
-├── src/                              # Vue 3 + TypeScript + Tailwind CSS v4 frontend
-│   ├── App.vue                       # 3-column desktop shell, header search, Album Tracklist & Up Next sidebar
-│   ├── style.css                     # Dark theme tokens & accessible custom range slider styles
+├── src/                                  # Vue 3 + TypeScript + Tailwind CSS v4 frontend
+│   ├── App.vue                           # 2-column desktop shell, minimal search header & Settings popover
+│   ├── style.css                         # Dark theme tokens & accessible custom range slider styles
 │   ├── stores/
-│   │   └── sonos.ts                  # Pinia store: Sonos polling, YT search, Album tracklists, Autoplay Radio, seeking
+│   │   └── sonos.ts                      # Pinia store: Sonos polling, grouping, YT search/mixes/likes/lyrics, Autoplay
 │   ├── types/
-│   │   └── sonos.ts                  # TypeScript interfaces for devices, playback status, favorites, and YT tracks
+│   │   └── sonos.ts                      # TypeScript interfaces for devices, zone groups, playback, lyrics & YT tracks
 │   └── components/
-│       ├── YouTubeSearchView.vue     # Grouped Singles, Albums, Playlists + Album Tracklist Drawer + infinite scroll
-│       ├── FavoritesView.vue         # Native Sonos Favorites (FV:2) grid
-│       ├── NowPlaying.vue            # Now Playing stage with artwork, interactive scrub bar & active album tracklist
-│       ├── VolumeControl.vue         # Persistent bottom player dock with transport controls, scrub bar & volume
-│       └── DevicePicker.vue          # Sonos room/zone selector & SSDP discovery trigger
-└── src-tauri/                        # Rust backend (Tauri v2)
+│       ├── YouTubeSearchView.vue         # Mood filters, Recommended Mixes, grouped Singles/Albums/Playlists
+│       ├── CollectionDetailView.vue      # Dedicated full-page Album & Playlist view with ambient artwork glow
+│       ├── LikedSongsView.vue            # Local + YouTube Music (LM) synced Liked Songs library
+│       ├── FavoritesView.vue             # Native Sonos Favorites (FV:2) grid
+│       ├── RightDrawer.vue               # Collapsible Up Next / Autoplay Radio & Lyrics side panel
+│       ├── RoomsPopover.vue              # Bottom-dock multi-room grouping & per-room volume mixer popover
+│       └── VolumeControl.vue             # Bottom player dock: Now Playing, Like/Dislike, transport, scrub & volume
+└── src-tauri/                            # Rust backend (Tauri v2)
     ├── Cargo.toml
     ├── tauri.conf.json
+    ├── icons/                            # Custom macOS .icns, .ico & multi-res PNG app icon bundle
     └── src/
-        ├── lib.rs                    # Tauri app builder, state management & command registration
-        ├── commands.rs               # IPC commands exposed to the Vue frontend
-        ├── media_keys.rs             # macOS MPRemoteCommandCenter & MPNowPlayingInfoCenter integration
+        ├── lib.rs                        # Tauri app builder, hide-to-tray window handling & command registration
+        ├── tray.rs                       # Native macOS menu bar tray dropdown & live state updates
+        ├── commands.rs                   # IPC commands exposed to the Vue frontend
+        ├── media_keys.rs                 # macOS MPRemoteCommandCenter & MPNowPlayingInfoCenter integration
         ├── sonos/
-        │   ├── discovery.rs          # UDP SSDP multicast discovery & device_description.xml parser
-        │   ├── models.rs             # Shared Rust data structures
-        │   └── soap.rs               # UPnP SOAP client (AVTransport, RenderingControl, ContentDirectory)
+        │   ├── discovery.rs              # UDP SSDP multicast discovery & device_description.xml parser
+        │   ├── models.rs                 # Shared Rust data structures
+        │   └── soap.rs                   # UPnP SOAP client (AVTransport, RenderingControl, ZoneGroupTopology, Favorites)
         └── streamer/
-            └── mod.rs                # Axum HTTP stream proxy, ffmpeg MP3 transcoding, yt-dlp & YouTube Music WEB_REMIX API
+            └── mod.rs                    # Axum stream proxy, verified ffmpeg MP3 streaming, yt-dlp & InnerTube API
 ```
 
 ---
@@ -139,8 +143,9 @@ cd src-tauri && cargo check && cargo test
 npm run tauri build
 ```
 
-The compiled macOS application bundle will be output to:
-`src-tauri/target/release/bundle/macos/Sonos Controller.app`
+The compiled macOS installers will be output to:
+- `src-tauri/target/release/bundle/dmg/Sonos Controller_0.2.0_aarch64.dmg`
+- `src-tauri/target/release/bundle/macos/Sonos Controller.app`
 
 ---
 

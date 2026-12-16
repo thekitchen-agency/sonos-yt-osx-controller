@@ -1,14 +1,17 @@
 use crate::media_keys::MacMediaController;
 use crate::sonos::discovery::discover_sonos_devices;
 use crate::sonos::models::{
-    PlaybackStatus, SharedSonosState, SonosDevice, SonosFavoriteItem, YtTrackResult,
+    PlaybackStatus, SharedSonosState, SonosDevice, SonosFavoriteItem, SonosZoneGroup,
+    YtLyricsResult, YtTrackResult,
 };
 use crate::sonos::soap::{
-    av_become_standalone_coordinator, av_next, av_pause, av_play, av_previous, av_seek,
-    av_set_transport_uri, browse_favorites, fetch_playback_status, play_favorite, rc_set_volume,
+    av_become_standalone_coordinator, av_join_group, av_leave_group, av_next, av_pause, av_play,
+    av_previous, av_seek, av_set_transport_uri, browse_favorites, fetch_playback_status,
+    get_zone_groups_with_volumes, play_favorite, rc_set_volume,
 };
 use crate::streamer::{
     build_youtube_didl_metadata, detect_local_lan_ip, get_youtube_collection_tracks,
+    get_youtube_personal_liked_tracks, get_youtube_recommended_playlists, get_youtube_track_lyrics,
     is_valid_video_id, resolve_youtube_audio_url, search_youtube_tracks, set_cookies_browser_pref,
     start_stream_proxy_server,
 };
@@ -152,8 +155,13 @@ pub async fn seek_track(
         };
 
         let lan_ip = detect_local_lan_ip()?;
-        let http_stream_url =
-            format!("http://{lan_ip}:{active_port}/stream/{vid}.mp3?start={position_secs}");
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let http_stream_url = format!(
+            "http://{lan_ip}:{active_port}/stream/{vid}.mp3?start={position_secs}&t={ts}"
+        );
         let track_title = title.unwrap_or_else(|| "YouTube Music".to_string());
         let track_artist = artist.unwrap_or_else(|| "YouTube Music".to_string());
         let didl_metadata =
@@ -169,7 +177,7 @@ pub async fn seek_track(
         }
         if !played_ok {
             let radio_uri = format!(
-                "x-rincon-mp3radio://{lan_ip}:{active_port}/stream/{vid}.mp3?start={position_secs}"
+                "x-rincon-mp3radio://{lan_ip}:{active_port}/stream/{vid}.mp3?start={position_secs}&t={ts}"
             );
             av_set_transport_uri(&speaker_ip, &radio_uri, &didl_metadata).await?;
             av_play(&speaker_ip).await?;
@@ -215,6 +223,39 @@ pub async fn get_youtube_playlist_tracks(
     playlist_id: String,
 ) -> Result<Vec<YtTrackResult>, String> {
     get_youtube_collection_tracks(&playlist_id).await
+}
+
+#[tauri::command]
+pub async fn get_youtube_recommended() -> Result<Vec<YtTrackResult>, String> {
+    get_youtube_recommended_playlists().await
+}
+
+#[tauri::command]
+pub async fn get_youtube_liked_music() -> Result<Vec<YtTrackResult>, String> {
+    get_youtube_personal_liked_tracks().await
+}
+
+#[tauri::command]
+pub async fn get_youtube_lyrics(video_id: String) -> Result<YtLyricsResult, String> {
+    get_youtube_track_lyrics(&video_id).await
+}
+
+#[tauri::command]
+pub async fn get_zone_groups(speaker_ip: String) -> Result<Vec<SonosZoneGroup>, String> {
+    get_zone_groups_with_volumes(&speaker_ip).await
+}
+
+#[tauri::command]
+pub async fn join_speaker_group(
+    member_ip: String,
+    coordinator_uuid: String,
+) -> Result<(), String> {
+    av_join_group(&member_ip, &coordinator_uuid).await
+}
+
+#[tauri::command]
+pub async fn leave_speaker_group(member_ip: String) -> Result<(), String> {
+    av_leave_group(&member_ip).await
 }
 
 #[tauri::command]
@@ -267,7 +308,11 @@ pub async fn stream_youtube_track(
     };
 
     let lan_ip = detect_local_lan_ip()?;
-    let http_stream_url = format!("http://{lan_ip}:{active_port}/stream/{video_id}.mp3");
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let http_stream_url = format!("http://{lan_ip}:{active_port}/stream/{video_id}.mp3?t={ts}");
     let didl_metadata =
         build_youtube_didl_metadata(&video_id, &http_stream_url, &title, &artist);
 
@@ -295,7 +340,8 @@ pub async fn stream_youtube_track(
     }
 
     if !played_ok {
-        let radio_uri = format!("x-rincon-mp3radio://{lan_ip}:{active_port}/stream/{video_id}.mp3");
+        let radio_uri =
+            format!("x-rincon-mp3radio://{lan_ip}:{active_port}/stream/{video_id}.mp3?t={ts}");
         av_set_transport_uri(&speaker_ip, &radio_uri, &didl_metadata).await?;
         av_play(&speaker_ip).await?;
     }

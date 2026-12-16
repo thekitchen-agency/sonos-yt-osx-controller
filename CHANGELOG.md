@@ -6,6 +6,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.2.0] - 2026-12-16
+
+### Added
+- **YouTube Music Featured Playlists, Recommended Mixes & Personal Liked Songs (`LM`):**
+  - Dual playlist search querying both **Featured Editorial Playlists** and **Community Playlists** concurrently via `WEB_REMIX` InnerTube, plus `musicTwoRowItemRenderer` carousel card parsing.
+  - **Recommended Mixes** shelf and left-sidebar quick access powered by YouTube Music's `FEmusic_home` browse feed merged with curated mixes (`get_youtube_recommended`).
+  - **Liked Songs** view (`LikedSongsView.vue`) with local persistence (`localStorage`), **Sync YT Likes** via browser cookies (`get_youtube_liked_music` for `list=LM`), and track-level **Like (`👍`) / Dislike (`👎`)** controls that immediately skip disliked tracks and exclude them from Autoplay Radio & queues.
+- **Sonos Multi-Room Grouping & Per-Room Volume:**
+  - Added UPnP `ZoneGroupTopology:1#GetZoneGroupState`, `x-rincon:<UUID>` group joining (`join_speaker_group`), standalone ungrouping (`leave_speaker_group`), and concurrent per-room volume polling (`get_zone_groups`).
+  - Added a compact **Rooms** pill in the bottom dock (`RoomsPopover.vue`) opening a native top-layer popover with speaker grouping toggles and per-room volume sliders.
+- **macOS Menu Bar Mini-Player & Background Playback:**
+  - Added native Tauri v2 macOS menu bar tray dropdown (`src-tauri/src/tray.rs`) showing live track title, Play/Pause, Next, Previous, Volume presets (`20%`–`80%`), Room switcher, and Open/Quit.
+  - Closing the main window now hides it to the menu bar so Sonos playback and Autoplay Radio continue uninterrupted.
+- **Live Lyrics Panel & Collapsible Right Drawer:**
+  - Added `get_youtube_lyrics` fetching static plain-text lyrics directly from YouTube Music's `MPLYt_...` lyrics tab.
+  - Added a collapsible **Right Drawer** (`RightDrawer.vue`) toggled from the bottom dock between **Up Next / Autoplay** and **Lyrics**.
+- **Full UI/UX Redesign & Custom macOS App Icon:**
+  - Decluttered into a 2-column default workspace with a minimal top search header and a native **Settings** popover (`popover="auto"`) for YouTube Premium browser cookies, speaker rescan, and Liked Songs sync.
+  - Added a dedicated full-page **Album & Playlist View** (`CollectionDetailView.vue`) with Back navigation, large artwork + ambient color wash, and hover-revealed row actions (click row to play).
+  - Retired the redundant `NowPlaying.vue` tab and duplicate Quick Mixes sidebar grid; consolidated active-track controls into the bottom player dock (`VolumeControl.vue`).
+  - Replaced placeholder black square icons with a custom brushed-obsidian & amber-gold macOS app icon bundle (`icon.icns`, `icon.ico`, and PNG sizes).
+
+### Fixed
+- **Streaming Reliability & Queue Recovery:**
+  - Upgraded `resolve_youtube_audio_url` to fetch `yt-dlp -j` metadata and cache both direct audio URLs and matching `http_headers` (`ResolvedStream`) with a 15-minute TTL.
+  - Passed resolved headers into `ffmpeg -headers`, verified initial MP3 bytes arrive before returning HTTP `200 OK` (with automatic cache eviction + fresh retry on upstream `403` / 0-byte failures), and attached `kill_on_drop(true)` via `FfmpegAudioStream` to prevent leaked `ffmpeg` child processes.
+  - Added `?t=<timestamp>` cache-busting query tokens to local stream URIs so Sonos reliably plays single-track retries.
+  - Fixed `ytStreamStartedAt` grace timing, added `NO_MEDIA_PRESENT` completion detection, and added automatic failed-track skip recovery (up to 3 consecutive failures) so queues never stall into silence.
+
+---
+
 ## [0.1.0] - 2026-11-04
 
 ### Added

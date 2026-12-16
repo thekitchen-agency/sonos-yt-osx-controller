@@ -1,4 +1,4 @@
-use crate::sonos::models::YtTrackResult;
+use crate::sonos::models::{YtLyricsResult, YtTrackResult};
 use crate::sonos::soap::xml_escape;
 use axum::{
     body::Body,
@@ -15,6 +15,7 @@ use std::net::UdpSocket;
 use std::process::Stdio;
 use std::sync::{LazyLock, RwLock};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio_util::io::ReaderStream;
@@ -24,10 +25,20 @@ use tokio_util::io::ReaderStream;
 static YT_COOKIES_BROWSER: LazyLock<RwLock<String>> =
     LazyLock::new(|| RwLock::new("auto".to_string()));
 
+/// Cached direct YouTube audio stream URL with matching HTTP headers and resolution timestamp.
+#[derive(Clone, Debug)]
+struct ResolvedStream {
+    url: String,
+    headers_raw: Option<String>,
+    resolved_at: std::time::Instant,
+}
+
+const STREAM_URL_CACHE_TTL: Duration = Duration::from_secs(900);
+
 /// Cache of pre-resolved direct YouTube audio URLs keyed by `video_id`.
 /// Pre-resolving before calling Sonos `SetAVTransportURI` + `Play` ensures Sonos's
 /// HTTP `HEAD`/`GET` request receives headers in milliseconds instead of timing out with UPnP 701.
-static RESOLVED_STREAM_URLS: LazyLock<RwLock<HashMap<String, String>>> =
+static RESOLVED_STREAM_URLS: LazyLock<RwLock<HashMap<String, ResolvedStream>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// Cache of YouTube InnerTube continuation tokens keyed by `"{query}::{category}"` for infinite pagination.
@@ -124,7 +135,29 @@ fn resolve_cookie_browser_candidates() -> Vec<Option<String>> {
     }
 }
 
-/// Pre-resolve and cache the direct YouTube audio stream URL for `video_id` before telling Sonos to play.
+/// Format `http_headers` JSON map from `yt-dlp -j` into CRLF-delimited header lines for `ffmpeg -headers`.
+fn format_ffmpeg_headers(headers_val: Option<&Value>) -> Option<String> {
+    let map = headers_val?.as_object()?;
+    let mut out = String::new();
+    for (k, v) in map {
+        if let Some(val_str) = v.as_str() {
+            if !k.contains(['\r', '\n']) && !val_str.contains(['\r', '\n']) {
+                out.push_str(k);
+                out.push_str(": ");
+                out.push_str(val_str);
+                out.push_str("\r\n");
+            }
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Pre-resolve and cache the direct YouTube audio stream URL and HTTP headers for `video_id`
+/// before telling Sonos to play.
 pub async fn resolve_youtube_audio_url(video_id: &str) -> Result<String, String> {
     let yt_bin = resolve_yt_dlp_bin().ok_or_else(|| {
         "yt-dlp is not installed yet (Homebrew is installing it or run `brew install yt-dlp`)"
@@ -144,21 +177,46 @@ pub async fn resolve_youtube_audio_url(video_id: &str) -> Result<String, String>
             "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio",
             "--no-playlist",
             "--no-warnings",
+            "-j",
         ]);
         if let Some(browser_spec) = cookie_opt {
             cmd.args(["--cookies-from-browser", browser_spec]);
         }
-        cmd.args(["-g", &yt_url]);
+        cmd.arg(&yt_url);
 
         match cmd.output().await {
             Ok(output) if output.status.success() => {
                 if let Ok(stdout_str) = String::from_utf8(output.stdout) {
-                    if let Some(direct_url) = stdout_str.lines().next().map(str::trim) {
-                        if !direct_url.is_empty() {
-                            if let Ok(mut cache) = RESOLVED_STREAM_URLS.write() {
-                                cache.insert(video_id.to_string(), direct_url.to_string());
+                    if let Some(first_line) = stdout_str.lines().find(|l| !l.trim().is_empty()) {
+                        if let Ok(val) = serde_json::from_str::<Value>(first_line) {
+                            let direct_url = val
+                                .get("url")
+                                .and_then(|v| v.as_str())
+                                .or_else(|| {
+                                    val.pointer("/requested_formats/0/url")
+                                        .and_then(|v| v.as_str())
+                                })
+                                .map(str::trim)
+                                .filter(|u| !u.is_empty());
+
+                            if let Some(url) = direct_url {
+                                let headers_raw = format_ffmpeg_headers(
+                                    val.get("http_headers").or_else(|| {
+                                        val.pointer("/requested_formats/0/http_headers")
+                                    }),
+                                );
+                                if let Ok(mut cache) = RESOLVED_STREAM_URLS.write() {
+                                    cache.insert(
+                                        video_id.to_string(),
+                                        ResolvedStream {
+                                            url: url.to_string(),
+                                            headers_raw,
+                                            resolved_at: std::time::Instant::now(),
+                                        },
+                                    );
+                                }
+                                return Ok(url.to_string());
                             }
-                            return Ok(direct_url.to_string());
                         }
                     }
                 }
@@ -250,6 +308,116 @@ pub async fn start_stream_proxy_server() -> Result<u16, String> {
     Ok(port)
 }
 
+/// Stream wrapper that yields a pre-verified initial MP3 chunk followed by `ffmpeg` stdout,
+/// holding the `Child` handle so `kill_on_drop(true)` terminates `ffmpeg` cleanly when Sonos disconnects.
+struct FfmpegAudioStream {
+    first_chunk: Option<axum::body::Bytes>,
+    reader: ReaderStream<tokio::process::ChildStdout>,
+    _child: tokio::process::Child,
+}
+
+impl futures::Stream for FfmpegAudioStream {
+    type Item = Result<axum::body::Bytes, std::io::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        if let Some(chunk) = self.first_chunk.take() {
+            return std::task::Poll::Ready(Some(Ok(chunk)));
+        }
+        std::pin::Pin::new(&mut self.reader).poll_next(cx)
+    }
+}
+
+/// Spawn `ffmpeg` to transcode `resolved` into 192kbps MP3 and verify that initial audio bytes arrive
+/// before returning `200 OK` to Sonos.
+async fn spawn_verified_ffmpeg_stream(
+    ffmpeg_bin: &str,
+    resolved: &ResolvedStream,
+    start_secs: u64,
+) -> Option<FfmpegAudioStream> {
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.env("PATH", enriched_path_env());
+    cmd.kill_on_drop(true);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-reconnect",
+        "1",
+        "-reconnect_streamed",
+        "1",
+        "-reconnect_delay_max",
+        "5",
+    ]);
+    if let Some(ref hdrs) = resolved.headers_raw {
+        cmd.args(["-headers", hdrs]);
+    }
+    if start_secs > 0 {
+        cmd.args(["-ss", &start_secs.to_string()]);
+    }
+    cmd.args([
+        "-i",
+        &resolved.url,
+        "-vn",
+        "-acodec",
+        "libmp3lame",
+        "-ab",
+        "192k",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+        "-f",
+        "mp3",
+        "pipe:1",
+    ]);
+
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+
+    let mut buf = vec![0u8; 8192];
+    let n = tokio::time::timeout(Duration::from_secs(8), stdout.read(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+
+    if n == 0 {
+        // ffmpeg exited before producing any audio (e.g. upstream 403 / expired URL)
+        let _ = child.kill().await;
+        return None;
+    }
+
+    Some(FfmpegAudioStream {
+        first_chunk: Some(axum::body::Bytes::copy_from_slice(&buf[..n])),
+        reader: ReaderStream::new(stdout),
+        _child: child,
+    })
+}
+
+/// Read a non-expired `ResolvedStream` from cache, or resolve a fresh one via `yt-dlp`.
+async fn get_or_resolve_stream(clean_id: &str, force_refresh: bool) -> Result<ResolvedStream, String> {
+    if !force_refresh {
+        if let Ok(cache) = RESOLVED_STREAM_URLS.read() {
+            if let Some(entry) = cache.get(clean_id) {
+                if entry.resolved_at.elapsed() < STREAM_URL_CACHE_TTL {
+                    return Ok(entry.clone());
+                }
+            }
+        }
+    } else if let Ok(mut cache) = RESOLVED_STREAM_URLS.write() {
+        cache.remove(clean_id);
+    }
+
+    resolve_youtube_audio_url(clean_id).await?;
+    RESOLVED_STREAM_URLS
+        .read()
+        .ok()
+        .and_then(|map| map.get(clean_id).cloned())
+        .ok_or_else(|| format!("Resolved stream missing from cache for {clean_id}"))
+}
+
 /// Axum handler for `GET /stream/:video_id` (and `HEAD /stream/:video_id`).
 /// Supports optional `?start=<seconds>` query parameter for instant scrubbing/seeking via `ffmpeg -ss`.
 /// Serves a real-time 192kbps `audio/mpeg` (MP3) stream transcoded via `ffmpeg` from the pre-resolved
@@ -296,74 +464,46 @@ async fn handle_stream_request(
             .unwrap_or_else(|_| StatusCode::OK.into_response());
     }
 
-    // Retrieve pre-resolved URL from cache, or resolve now if uncached
-    let cached_url = RESOLVED_STREAM_URLS
-        .read()
-        .ok()
-        .and_then(|map| map.get(&clean_id).cloned());
-
-    let direct_url = match cached_url {
-        Some(url) => url,
-        None => match resolve_youtube_audio_url(&clean_id).await {
-            Ok(url) => url,
-            Err(err) => {
-                return (StatusCode::BAD_GATEWAY, err).into_response();
-            }
-        },
+    // Retrieve pre-resolved URL + headers from cache (with TTL), or resolve now if missing/expired
+    let mut resolved = match get_or_resolve_stream(&clean_id, false).await {
+        Ok(entry) => entry,
+        Err(err) => {
+            return (StatusCode::BAD_GATEWAY, err).into_response();
+        }
     };
 
     // Preferred path: real-time MP3 transcode via ffmpeg (`audio/mpeg`) for 100% Sonos compatibility
     if let Some(ffmpeg_bin) = resolve_ffmpeg_bin() {
-        let mut cmd = Command::new(&ffmpeg_bin);
-        cmd.env("PATH", enriched_path_env());
-        cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-reconnect",
-            "1",
-            "-reconnect_streamed",
-            "1",
-            "-reconnect_delay_max",
-            "5",
-        ]);
-        if start_secs > 0 {
-            cmd.args(["-ss", &start_secs.to_string()]);
-        }
-        cmd.args([
-            "-i",
-            &direct_url,
-            "-vn",
-            "-acodec",
-            "libmp3lame",
-            "-ab",
-            "192k",
-            "-ar",
-            "44100",
-            "-ac",
-            "2",
-            "-f",
-            "mp3",
-            "pipe:1",
-        ]);
+        let mut stream_opt = spawn_verified_ffmpeg_stream(&ffmpeg_bin, &resolved, start_secs).await;
 
-        if let Ok(mut child) = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
-            if let Some(stdout) = child.stdout.take() {
-                let reader_stream = ReaderStream::new(stdout);
-                let body = Body::from_stream(reader_stream);
-                return Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "audio/mpeg")
-                    .header(header::ACCEPT_RANGES, "none")
-                    .header(header::CACHE_CONTROL, "no-cache")
-                    .body(body)
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        // If ffmpeg produced 0 bytes (stale URL / upstream 403), force-refresh URL once and retry
+        if stream_opt.is_none() {
+            if let Ok(fresh) = get_or_resolve_stream(&clean_id, true).await {
+                resolved = fresh;
+                stream_opt = spawn_verified_ffmpeg_stream(&ffmpeg_bin, &resolved, start_secs).await;
             }
         }
+
+        if let Some(audio_stream) = stream_opt {
+            let body = Body::from_stream(audio_stream);
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "audio/mpeg")
+                .header(header::ACCEPT_RANGES, "none")
+                .header(header::CACHE_CONTROL, "no-cache")
+                .body(body)
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+
+        return (
+            StatusCode::BAD_GATEWAY,
+            "Upstream YouTube audio stream failed to start in ffmpeg",
+        )
+            .into_response();
     }
 
     // Fallback: proxy upstream audio stream directly
-    match proxy_direct_audio_url(&direct_url, &headers).await {
+    match proxy_direct_audio_url(&resolved.url, &headers).await {
         Ok(resp) => resp,
         Err(err) => (StatusCode::BAD_GATEWAY, err).into_response(),
     }
@@ -662,49 +802,37 @@ fn concat_runs(runs_val: Option<&Value>) -> String {
     out.trim().to_string()
 }
 
-/// Query real YouTube Music (`https://music.youtube.com/youtubei/v1/search`) using the `WEB_REMIX` client
-/// and category filter `params` for Songs (`"single"`), Official Albums (`"album"`), or Playlists (`"playlist"`).
-async fn search_youtube_http_category(
-    base_query: &str,
-    category: &str,
-    limit: usize,
-) -> Result<(Vec<YtTrackResult>, Option<String>), String> {
-    let client = Client::builder()
+/// Build a configured reqwest HTTP client for YouTube Music `WEB_REMIX` InnerTube requests.
+fn build_ytm_client() -> Result<Client, String> {
+    Client::builder()
         .timeout(Duration::from_secs(8))
         .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
         .build()
-        .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
+        .map_err(|e| format!("Failed to create HTTP client: {e}"))
+}
 
-    // YouTube Music WEB_REMIX search filter params:
-    // - Songs: "EgWKAQIIAWoKEAMQBBAJEAoQBQ=="
-    // - Albums: "EgWKAQIYAWoKEAMQBBAJEAoQBQ=="
-    // - Community Playlists: "EgeKAQQoAEABahAQBRAKEAMQCRAEEBAQFRAR"
-    let (ytm_query, params) = match category {
-        "album" => {
-            let lower = base_query.to_lowercase();
-            let q = if lower.contains("album") {
-                base_query.to_string()
-            } else {
-                format!("{base_query} albums")
-            };
-            (q, "EgWKAQIYAWoKEAMQBBAJEAoQBQ==")
+/// Shared YouTube Music `WEB_REMIX` client context payload.
+fn ytm_web_remix_context() -> Value {
+    serde_json::json!({
+        "client": {
+            "clientName": "WEB_REMIX",
+            "clientVersion": "1.20250317.01.00",
+            "hl": "en",
+            "gl": "US"
         }
-        "playlist" => (
-            base_query.to_string(),
-            "EgeKAQQoAEABahAQBRAKEAMQCRAEEBAQFRAR",
-        ),
-        _ => (base_query.to_string(), "EgWKAQIIAWoKEAMQBBAJEAoQBQ=="),
-    };
+    })
+}
 
+/// Execute a single YouTube Music `WEB_REMIX` `/youtubei/v1/search` call with a given filter `params`.
+async fn execute_ytm_search_request(
+    client: &Client,
+    ytm_query: &str,
+    params: &str,
+    category: &str,
+    limit: usize,
+) -> Result<(Vec<YtTrackResult>, Option<String>), String> {
     let payload = serde_json::json!({
-        "context": {
-            "client": {
-                "clientName": "WEB_REMIX",
-                "clientVersion": "1.20250317.01.00",
-                "hl": "en",
-                "gl": "US"
-            }
-        },
+        "context": ytm_web_remix_context(),
         "query": ytm_query,
         "params": params
     });
@@ -731,27 +859,95 @@ async fn search_youtube_http_category(
     Ok((tracks, next_token))
 }
 
+/// Query real YouTube Music (`https://music.youtube.com/youtubei/v1/search`) using the `WEB_REMIX` client
+/// and category filter `params` for Songs (`"single"`), Official Albums (`"album"`), or Playlists (`"playlist"`).
+async fn search_youtube_http_category(
+    base_query: &str,
+    category: &str,
+    limit: usize,
+) -> Result<(Vec<YtTrackResult>, Option<String>), String> {
+    let client = build_ytm_client()?;
+
+    // YouTube Music WEB_REMIX search filter params:
+    // - Songs: "EgWKAQIIAWoKEAMQBBAJEAoQBQ=="
+    // - Albums: "EgWKAQIYAWoKEAMQBBAJEAoQBQ=="
+    // - Featured Editorial Playlists: "EgeKAQQoADgBagwQDhAKEAMQBBAJEAU="
+    // - Community Playlists: "EgeKAQQoAEABahAQBRAKEAMQCRAEEBAQFRAR"
+    if category == "playlist" {
+        let half_limit = (limit / 2).max(8);
+        let featured_fut = execute_ytm_search_request(
+            &client,
+            base_query,
+            "EgeKAQQoADgBagwQDhAKEAMQBBAJEAU=",
+            "playlist",
+            half_limit,
+        );
+        let community_fut = execute_ytm_search_request(
+            &client,
+            base_query,
+            "EgeKAQQoAEABahAQBRAKEAMQCRAEEBAQFRAR",
+            "playlist",
+            limit,
+        );
+        let (featured_res, community_res) = tokio::join!(featured_fut, community_fut);
+
+        if featured_res.is_err() && community_res.is_err() {
+            return featured_res;
+        }
+
+        let mut merged = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut next_token: Option<String> = None;
+
+        for res in [featured_res, community_res] {
+            if let Ok((items, token)) = res {
+                if next_token.is_none() {
+                    next_token = token;
+                }
+                for item in items {
+                    let key = item
+                        .playlist_id
+                        .clone()
+                        .unwrap_or_else(|| item.video_id.clone());
+                    if seen.insert(key) {
+                        merged.push(item);
+                        if merged.len() >= limit {
+                            return Ok((merged, next_token));
+                        }
+                    }
+                }
+            }
+        }
+
+        return Ok((merged, next_token));
+    }
+
+    let (ytm_query, params) = match category {
+        "album" => {
+            let lower = base_query.to_lowercase();
+            let q = if lower.contains("album") {
+                base_query.to_string()
+            } else {
+                format!("{base_query} albums")
+            };
+            (q, "EgWKAQIYAWoKEAMQBBAJEAoQBQ==")
+        }
+        _ => (base_query.to_string(), "EgWKAQIIAWoKEAMQBBAJEAoQBQ=="),
+    };
+
+    execute_ytm_search_request(&client, &ytm_query, params, category, limit).await
+}
+
 /// Fetch the next page of YouTube Music search results using `WEB_REMIX` `/youtubei/v1/search` continuation API.
 async fn fetch_youtube_continuation(
     continuation_token: &str,
     category: &str,
     limit: usize,
 ) -> Result<(Vec<YtTrackResult>, Option<String>), String> {
-    let client = Client::builder()
-        .timeout(Duration::from_secs(8))
-        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
+    let client = build_ytm_client()?;
 
     let payload = serde_json::json!({
-        "context": {
-            "client": {
-                "clientName": "WEB_REMIX",
-                "clientVersion": "1.20250317.01.00",
-                "hl": "en",
-                "gl": "US"
-            }
-        },
+        "context": ytm_web_remix_context(),
         "continuation": continuation_token
     });
 
@@ -791,21 +987,10 @@ pub async fn get_youtube_collection_tracks(playlist_id: &str) -> Result<Vec<YtTr
         return Err("Empty album or playlist ID".to_string());
     }
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(8))
-        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
+    let client = build_ytm_client()?;
 
     let payload = serde_json::json!({
-        "context": {
-            "client": {
-                "clientName": "WEB_REMIX",
-                "clientVersion": "1.20250317.01.00",
-                "hl": "en",
-                "gl": "US"
-            }
-        },
+        "context": ytm_web_remix_context(),
         "playlistId": clean_pid
     });
 
@@ -948,6 +1133,16 @@ fn collect_renderers_for_category(
             // Primary YouTube Music WEB_REMIX renderer: musicResponsiveListItemRenderer
             if let Some(mrlir) = map.get("musicResponsiveListItemRenderer") {
                 if let Some(item) = parse_ytm_responsive_item(mrlir, category) {
+                    out.push(item);
+                    if out.len() >= limit {
+                        return;
+                    }
+                }
+            }
+
+            // Carousel / shelf card renderer (YouTube Music Home mixes & editorial playlists)
+            if let Some(mtrir) = map.get("musicTwoRowItemRenderer") {
+                if let Some(item) = parse_ytm_two_row_item(mtrir, category) {
                     out.push(item);
                     if out.len() >= limit {
                         return;
@@ -1146,6 +1341,408 @@ fn parse_ytm_responsive_item(mrlir: &Value, category: &str) -> Option<YtTrackRes
     }
 }
 
+/// Parse a YouTube Music `musicTwoRowItemRenderer` (used in `FEmusic_home` shelves and Featured carousels).
+fn parse_ytm_two_row_item(tr: &Value, category: &str) -> Option<YtTrackResult> {
+    let title = concat_runs(tr.pointer("/title/runs"));
+    if title.is_empty() {
+        return None;
+    }
+    let subtitle = concat_runs(tr.pointer("/subtitle/runs"));
+
+    let thumbnail_url = tr
+        .pointer("/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails")
+        .and_then(|t| t.as_array())
+        .and_then(|arr| arr.last())
+        .and_then(|item| item.get("url"))
+        .and_then(|u| u.as_str())
+        .map(upgrade_ytm_thumbnail);
+
+    let watch_playlist_id = tr
+        .pointer("/thumbnailOverlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchPlaylistEndpoint/playlistId")
+        .and_then(|v| v.as_str());
+
+    let watch_video_id = tr
+        .pointer("/thumbnailOverlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId")
+        .or_else(|| tr.pointer("/navigationEndpoint/watchEndpoint/videoId"))
+        .and_then(|v| v.as_str());
+
+    let browse_id = tr
+        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+        .and_then(|v| v.as_str());
+
+    match category {
+        "playlist" => {
+            let pid = watch_playlist_id
+                .filter(|p| !p.starts_with("OLAK"))
+                .or_else(|| {
+                    browse_id
+                        .filter(|b| b.starts_with("VL"))
+                        .map(|b| b.trim_start_matches("VL"))
+                        .filter(|b| !b.is_empty() && *b != "LM" && !b.starts_with("OLAK"))
+                })?;
+
+            let (artist, duration) = if subtitle.contains(" • ") {
+                let parts: Vec<&str> = subtitle.split(" • ").collect();
+                let first = parts.first().map(|s| s.trim()).unwrap_or("");
+                let rest = parts[1..].join(" • ");
+                (
+                    if first.is_empty() {
+                        "YouTube Music".to_string()
+                    } else {
+                        first.to_string()
+                    },
+                    if rest.is_empty() {
+                        "Recommended Mix".to_string()
+                    } else {
+                        rest
+                    },
+                )
+            } else if !subtitle.is_empty() {
+                (subtitle, "Recommended Mix".to_string())
+            } else {
+                ("YouTube Music".to_string(), "Recommended Mix".to_string())
+            };
+
+            Some(YtTrackResult {
+                video_id: format!("playlist:{pid}"),
+                title,
+                artist,
+                duration,
+                thumbnail_url,
+                category: "playlist".to_string(),
+                playlist_id: Some(pid.to_string()),
+            })
+        }
+        "album" => {
+            let pid = watch_playlist_id
+                .filter(|p| !p.starts_with("RD") && !p.starts_with("PL"))
+                .or_else(|| browse_id.filter(|b| b.starts_with("MPREb_") || b.starts_with("OLAK")))?;
+
+            let (artist, duration) = if subtitle.contains(" • ") {
+                let parts: Vec<&str> = subtitle.split(" • ").collect();
+                let artist = parts
+                    .get(1)
+                    .or_else(|| parts.first())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("YouTube Music")
+                    .to_string();
+                let dur = parts
+                    .last()
+                    .map(|s| format!("{} Album", s.trim()))
+                    .unwrap_or_else(|| "Album".to_string());
+                (artist, dur)
+            } else {
+                (
+                    if subtitle.is_empty() {
+                        "YouTube Music".to_string()
+                    } else {
+                        subtitle
+                    },
+                    "Album".to_string(),
+                )
+            };
+
+            Some(YtTrackResult {
+                video_id: format!("album:{pid}"),
+                title,
+                artist,
+                duration,
+                thumbnail_url,
+                category: "album".to_string(),
+                playlist_id: Some(pid.to_string()),
+            })
+        }
+        "single" => {
+            let vid = watch_video_id.filter(|v| is_valid_video_id(v))?;
+            Some(YtTrackResult {
+                video_id: vid.to_string(),
+                title,
+                artist: if subtitle.is_empty() {
+                    "YouTube Music".to_string()
+                } else {
+                    subtitle
+                },
+                duration: "Track".to_string(),
+                thumbnail_url: thumbnail_url
+                    .or_else(|| Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"))),
+                category: "single".to_string(),
+                playlist_id: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Fetch recommended mixes & featured editorial playlists from YouTube Music `FEmusic_home`
+/// merged with official Featured Playlists so playable curated mixes are always available.
+pub async fn get_youtube_recommended_playlists() -> Result<Vec<YtTrackResult>, String> {
+    let client = build_ytm_client()?;
+
+    let home_payload = serde_json::json!({
+        "context": ytm_web_remix_context(),
+        "browseId": "FEmusic_home"
+    });
+
+    let home_fut = async {
+        let resp_text = client
+            .post("https://music.youtube.com/youtubei/v1/browse?prettyPrint=false")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::ORIGIN, "https://music.youtube.com")
+            .header(reqwest::header::REFERER, "https://music.youtube.com/")
+            .body(home_payload.to_string())
+            .send()
+            .await
+            .map_err(|e| format!("YouTube Music home browse failed: {e}"))?
+            .text()
+            .await
+            .map_err(|e| format!("Failed to read YouTube Music home response: {e}"))?;
+
+        let json_val: Value = serde_json::from_str(&resp_text)
+            .map_err(|e| format!("Failed to parse YouTube Music home JSON: {e}"))?;
+
+        let mut items = Vec::new();
+        collect_renderers_for_category(&json_val, "playlist", 16, &mut items);
+        Ok::<Vec<YtTrackResult>, String>(items)
+    };
+
+    let featured_fut = execute_ytm_search_request(
+        &client,
+        "essential mix today hits",
+        "EgeKAQQoADgBagwQDhAKEAMQBBAJEAU=",
+        "playlist",
+        12,
+    );
+
+    let (home_res, featured_res) = tokio::join!(home_fut, featured_fut);
+
+    let mut merged = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let Ok(home_items) = home_res {
+        for item in home_items {
+            let key = item
+                .playlist_id
+                .clone()
+                .unwrap_or_else(|| item.video_id.clone());
+            if seen.insert(key) {
+                merged.push(item);
+            }
+        }
+    }
+
+    if let Ok((featured_items, _)) = featured_res {
+        for item in featured_items {
+            let key = item
+                .playlist_id
+                .clone()
+                .unwrap_or_else(|| item.video_id.clone());
+            if seen.insert(key) {
+                merged.push(item);
+                if merged.len() >= 24 {
+                    break;
+                }
+            }
+        }
+    }
+
+    if merged.is_empty() {
+        return Err("Unable to load recommended YouTube Music mixes right now.".to_string());
+    }
+
+    Ok(merged)
+}
+
+/// Sync the user's personal YouTube Music Liked Songs (`list=LM`) using their configured browser cookies.
+pub async fn get_youtube_personal_liked_tracks() -> Result<Vec<YtTrackResult>, String> {
+    let yt_bin = resolve_yt_dlp_bin().ok_or_else(|| {
+        "yt-dlp is required to sync your YouTube Music Liked Songs library.".to_string()
+    })?;
+
+    let pref = get_cookies_browser_pref();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let browser_spec = match pref.as_str() {
+        "arc" => format!("chrome:{home}/Library/Application Support/Arc/User Data"),
+        "chrome" | "safari" | "brave" | "firefox" | "edge" | "vivaldi" => pref,
+        _ => {
+            return Err(
+                "Select your signed-in browser (Chrome, Arc, Safari, etc.) in the top Cookie selector to sync your YouTube Music Liked Songs."
+                    .to_string(),
+            );
+        }
+    };
+
+    let output = Command::new(&yt_bin)
+        .env("PATH", enriched_path_env())
+        .args([
+            "--cookies-from-browser",
+            &browser_spec,
+            "--flat-playlist",
+            "--playlist-end",
+            "100",
+            "--dump-json",
+            "--no-warnings",
+            "https://music.youtube.com/playlist?list=LM",
+        ])
+        .output()
+        .await
+        .map_err(|e| format!("Failed to invoke yt-dlp for Liked Songs: {e}"))?;
+
+    if !output.status.success() {
+        let stderr_str = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr_str.is_empty() {
+            "Could not read your YouTube Music Liked Songs (`LM`). Ensure you are signed into music.youtube.com in the selected browser.".to_string()
+        } else {
+            format!("YouTube Music cookie sync error: {stderr_str}")
+        });
+    }
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let mut parsed = parse_yt_dlp_json_lines(&stdout_str);
+    let mut seen = std::collections::HashSet::new();
+    let mut tracks = Vec::new();
+
+    for mut item in parsed.drain(..) {
+        if is_valid_video_id(&item.video_id) && seen.insert(item.video_id.clone()) {
+            // Tracks in Liked Music are always individual playable singles regardless of title words like "Mix"
+            item.category = "single".to_string();
+            tracks.push(item);
+        }
+    }
+
+    if tracks.is_empty() {
+        return Err(
+            "No Liked Songs returned. Confirm you are logged into music.youtube.com in your chosen browser."
+                .to_string(),
+        );
+    }
+
+    Ok(tracks)
+}
+
+/// Recursively locate a YouTube Music Lyrics tab browse ID (`MPLYt_...`) inside `/youtubei/v1/next`.
+fn find_lyrics_browse_id(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            if let Some(bid) = map.get("browseId").and_then(|v| v.as_str()) {
+                if bid.starts_with("MPLYt_") {
+                    return Some(bid.to_string());
+                }
+            }
+            for v in map.values() {
+                if let Some(found) = find_lyrics_browse_id(v) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(found) = find_lyrics_browse_id(item) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Recursively locate `musicDescriptionShelfRenderer` lyrics text & optional source footer.
+fn extract_lyrics_shelf(value: &Value) -> Option<YtLyricsResult> {
+    match value {
+        Value::Object(map) => {
+            if let Some(shelf) = map.get("musicDescriptionShelfRenderer") {
+                let lyrics = concat_runs(shelf.pointer("/description/runs"));
+                if !lyrics.is_empty() {
+                    let footer = concat_runs(shelf.pointer("/footer/runs"));
+                    return Some(YtLyricsResult {
+                        lyrics,
+                        source: if footer.is_empty() {
+                            None
+                        } else {
+                            Some(footer)
+                        },
+                    });
+                }
+            }
+            for v in map.values() {
+                if let Some(found) = extract_lyrics_shelf(v) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(found) = extract_lyrics_shelf(item) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Fetch static plain-text lyrics for `video_id` directly from YouTube Music's Lyrics tab (`MPLYt_...`).
+pub async fn get_youtube_track_lyrics(video_id: &str) -> Result<YtLyricsResult, String> {
+    let clean_vid = video_id.trim();
+    if !is_valid_video_id(clean_vid) {
+        return Err("Invalid YouTube video ID".to_string());
+    }
+
+    let client = build_ytm_client()?;
+    let next_payload = serde_json::json!({
+        "context": ytm_web_remix_context(),
+        "videoId": clean_vid
+    });
+
+    let next_text = client
+        .post("https://music.youtube.com/youtubei/v1/next?prettyPrint=false")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::ORIGIN, "https://music.youtube.com")
+        .header(reqwest::header::REFERER, "https://music.youtube.com/")
+        .body(next_payload.to_string())
+        .send()
+        .await
+        .map_err(|e| format!("Failed to fetch YouTube Music track tabs: {e}"))?
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read YouTube Music next response: {e}"))?;
+
+    let next_json: Value = serde_json::from_str(&next_text)
+        .map_err(|e| format!("Failed to parse YouTube Music next JSON: {e}"))?;
+
+    let Some(lyrics_browse_id) = find_lyrics_browse_id(&next_json) else {
+        return Err("Lyrics are not available for this track.".to_string());
+    };
+
+    let browse_payload = serde_json::json!({
+        "context": ytm_web_remix_context(),
+        "browseId": lyrics_browse_id
+    });
+
+    let browse_text = client
+        .post("https://music.youtube.com/youtubei/v1/browse?prettyPrint=false")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::ORIGIN, "https://music.youtube.com")
+        .header(reqwest::header::REFERER, "https://music.youtube.com/")
+        .body(browse_payload.to_string())
+        .send()
+        .await
+        .map_err(|e| format!("Failed to fetch YouTube Music lyrics: {e}"))?
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read YouTube Music lyrics response: {e}"))?;
+
+    let browse_json: Value = serde_json::from_str(&browse_text)
+        .map_err(|e| format!("Failed to parse YouTube Music lyrics JSON: {e}"))?;
+
+    extract_lyrics_shelf(&browse_json)
+        .ok_or_else(|| "Lyrics are not available for this track.".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1159,6 +1756,82 @@ mod tests {
         assert_eq!(items[0].title, "Never Gonna Give You Up");
         assert_eq!(items[0].artist, "Rick Astley");
         assert_eq!(items[0].duration, "3:33");
+    }
+
+    #[test]
+    fn test_parse_ytm_two_row_item_playlist_and_album() {
+        let playlist_card = serde_json::json!({
+            "title": { "runs": [{ "text": "Mellow Pop Classics" }] },
+            "subtitle": { "runs": [{ "text": "Coldplay, Adele, Ed Sheeran" }] },
+            "navigationEndpoint": {
+                "browseEndpoint": { "browseId": "VLRDCLAK5uy_example123" }
+            },
+            "thumbnailRenderer": {
+                "musicThumbnailRenderer": {
+                    "thumbnail": {
+                        "thumbnails": [
+                            { "url": "https://lh3.googleusercontent.com/abc=w226-h226-l90-rj" }
+                        ]
+                    }
+                }
+            },
+            "thumbnailOverlay": {
+                "musicItemThumbnailOverlayRenderer": {
+                    "content": {
+                        "musicPlayButtonRenderer": {
+                            "playNavigationEndpoint": {
+                                "watchPlaylistEndpoint": { "playlistId": "RDCLAK5uy_example123" }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let parsed = parse_ytm_two_row_item(&playlist_card, "playlist")
+            .expect("Expected valid playlist card");
+        assert_eq!(parsed.title, "Mellow Pop Classics");
+        assert_eq!(parsed.artist, "Coldplay, Adele, Ed Sheeran");
+        assert_eq!(parsed.category, "playlist");
+        assert_eq!(parsed.playlist_id.as_deref(), Some("RDCLAK5uy_example123"));
+        assert_eq!(
+            parsed.thumbnail_url.as_deref(),
+            Some("https://lh3.googleusercontent.com/abc=w544-h544-l90-rj")
+        );
+
+        let artist_card = serde_json::json!({
+            "title": { "runs": [{ "text": "Eminem" }] },
+            "subtitle": { "runs": [{ "text": "Artist" }] },
+            "navigationEndpoint": {
+                "browseEndpoint": { "browseId": "UCedvG39x" }
+            }
+        });
+        assert!(parse_ytm_two_row_item(&artist_card, "playlist").is_none());
+
+        let album_card = serde_json::json!({
+            "title": { "runs": [{ "text": "The Eminem Show" }] },
+            "subtitle": { "runs": [{ "text": "Album • Eminem • 2002" }] },
+            "navigationEndpoint": {
+                "browseEndpoint": { "browseId": "MPREb_xyz" }
+            },
+            "thumbnailOverlay": {
+                "musicItemThumbnailOverlayRenderer": {
+                    "content": {
+                        "musicPlayButtonRenderer": {
+                            "playNavigationEndpoint": {
+                                "watchPlaylistEndpoint": { "playlistId": "OLAK5uy_album999" }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        assert!(parse_ytm_two_row_item(&album_card, "playlist").is_none());
+        let parsed_album =
+            parse_ytm_two_row_item(&album_card, "album").expect("Expected valid album card");
+        assert_eq!(parsed_album.playlist_id.as_deref(), Some("OLAK5uy_album999"));
+        assert_eq!(parsed_album.artist, "Eminem");
+        assert_eq!(parsed_album.duration, "2002 Album");
     }
 
     #[test]

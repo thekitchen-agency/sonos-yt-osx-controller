@@ -32,6 +32,8 @@ export interface SonosFavoriteItem {
 
 export type YtResultCategory = "single" | "album" | "playlist";
 
+export type TrackRating = "LIKE" | "DISLIKE" | "NONE";
+
 export interface YtTrackResult {
   videoId: string;
   title: string;
@@ -42,4 +44,26 @@ export interface YtTrackResult {
   playlistId?: string | null;
 }
 
-export type ActiveTab = "now-playing" | "favorites" | "youtube";
+export interface SonosZoneMember {
+  uuid: string;
+  ip: string;
+  roomName: string;
+  isCoordinator: boolean;
+  volume: number;
+}
+
+export interface SonosZoneGroup {
+  coordinatorUuid: string;
+  coordinatorIp: string;
+  coordinatorName: string;
+  members: SonosZoneMember[];
+}
+
+export interface YtLyricsResult {
+  lyrics: string;
+  source: string | null;
+}
+
+export type ActiveTab = "youtube" | "liked" | "favorites";
+
+export type RightDrawerMode = "closed" | "queue" | "lyrics";

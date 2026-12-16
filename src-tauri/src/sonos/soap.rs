@@ -1,6 +1,8 @@
-use crate::sonos::models::{PlaybackStatus, SonosFavoriteItem};
+use crate::sonos::models::{PlaybackStatus, SonosFavoriteItem, SonosZoneGroup, SonosZoneMember};
+use futures::future::join_all;
 use reqwest::Client;
 use std::time::Duration;
+use url::Url;
 
 pub const AV_TRANSPORT_ENDPOINT: &str = "/MediaRenderer/AVTransport/Control";
 pub const AV_TRANSPORT_SERVICE: &str = "urn:schemas-upnp-org:service:AVTransport:1";
@@ -10,6 +12,9 @@ pub const RENDERING_CONTROL_SERVICE: &str = "urn:schemas-upnp-org:service:Render
 
 pub const CONTENT_DIRECTORY_ENDPOINT: &str = "/MediaServer/ContentDirectory/Control";
 pub const CONTENT_DIRECTORY_SERVICE: &str = "urn:schemas-upnp-org:service:ContentDirectory:1";
+
+pub const ZONE_GROUP_TOPOLOGY_ENDPOINT: &str = "/ZoneGroupTopology/Control";
+pub const ZONE_GROUP_TOPOLOGY_SERVICE: &str = "urn:schemas-upnp-org:service:ZoneGroupTopology:1";
 
 /// Escape special XML characters so values or inner DIDL-Lite XML can be embedded inside SOAP tags.
 pub fn xml_escape(input: &str) -> String {
@@ -459,6 +464,164 @@ pub async fn fetch_playback_status(ip: &str) -> Result<PlaybackStatus, String> {
     Ok(status)
 }
 
+/// Parse `ZoneGroupTopology:1#GetZoneGroupState` SOAP XML into structured Sonos speaker groups.
+pub fn parse_zone_group_state_xml(soap_xml: &str) -> Result<Vec<SonosZoneGroup>, String> {
+    let outer_doc = roxmltree::Document::parse(soap_xml)
+        .map_err(|e| format!("Invalid ZoneGroupTopology SOAP XML: {e}"))?;
+
+    let Some(state_xml) = find_xml_tag_text(&outer_doc, "ZoneGroupState") else {
+        return Ok(Vec::new());
+    };
+
+    let state_doc = roxmltree::Document::parse(&state_xml)
+        .map_err(|e| format!("Invalid inner ZoneGroupState XML: {e}"))?;
+
+    let mut groups = Vec::new();
+
+    for group_node in state_doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("ZoneGroup"))
+    {
+        let coordinator_uuid = group_node
+            .attribute("Coordinator")
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        let mut members = Vec::new();
+        for member_node in group_node.children().filter(|n| {
+            n.is_element() && n.tag_name().name().eq_ignore_ascii_case("ZoneGroupMember")
+        }) {
+            // Skip bonded invisible subwoofers / surrounds
+            if member_node.attribute("Invisible") == Some("1") {
+                continue;
+            }
+            let uuid = member_node
+                .attribute("UUID")
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let location = member_node.attribute("Location").unwrap_or("");
+            let ip = Url::parse(location)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_default();
+            if uuid.is_empty() || ip.is_empty() {
+                continue;
+            }
+            let room_name = member_node
+                .attribute("ZoneName")
+                .unwrap_or("Sonos Room")
+                .trim()
+                .to_string();
+
+            let is_coordinator = uuid == coordinator_uuid;
+            members.push(SonosZoneMember {
+                uuid,
+                ip,
+                room_name,
+                is_coordinator,
+                volume: 0,
+            });
+        }
+
+        if members.is_empty() {
+            continue;
+        }
+
+        // Put coordinator first for deterministic UI ordering
+        members.sort_by(|a, b| {
+            b.is_coordinator
+                .cmp(&a.is_coordinator)
+                .then_with(|| a.room_name.cmp(&b.room_name))
+        });
+
+        let coord = members
+            .iter()
+            .find(|m| m.is_coordinator)
+            .unwrap_or(&members[0]);
+
+        groups.push(SonosZoneGroup {
+            coordinator_uuid: coord.uuid.clone(),
+            coordinator_ip: coord.ip.clone(),
+            coordinator_name: coord.room_name.clone(),
+            members,
+        });
+    }
+
+    groups.sort_by(|a, b| a.coordinator_name.cmp(&b.coordinator_name));
+    Ok(groups)
+}
+
+/// Fetch all Sonos multi-room groups and populate each speaker's live volume concurrently.
+pub async fn get_zone_groups_with_volumes(any_speaker_ip: &str) -> Result<Vec<SonosZoneGroup>, String> {
+    let xml = send_soap_request(
+        any_speaker_ip,
+        ZONE_GROUP_TOPOLOGY_ENDPOINT,
+        ZONE_GROUP_TOPOLOGY_SERVICE,
+        "GetZoneGroupState",
+        "",
+    )
+    .await?;
+
+    let mut groups = parse_zone_group_state_xml(&xml)?;
+
+    // Gather all unique member IPs and query their volume in parallel
+    let ips: Vec<String> = groups
+        .iter()
+        .flat_map(|g| g.members.iter().map(|m| m.ip.clone()))
+        .collect();
+
+    let vol_futures = ips.iter().map(|ip| {
+        let ip_owned = ip.clone();
+        async move {
+            let vol = send_soap_request(
+                &ip_owned,
+                RENDERING_CONTROL_ENDPOINT,
+                RENDERING_CONTROL_SERVICE,
+                "GetVolume",
+                "<InstanceID>0</InstanceID><Channel>Master</Channel>",
+            )
+            .await
+            .ok()
+            .and_then(|resp| parse_volume_xml(&resp))
+            .unwrap_or(0);
+            (ip_owned, vol)
+        }
+    });
+
+    let vol_map: std::collections::HashMap<String, u16> =
+        join_all(vol_futures).await.into_iter().collect();
+
+    for group in &mut groups {
+        for member in &mut group.members {
+            if let Some(&v) = vol_map.get(&member.ip) {
+                member.volume = v;
+            }
+        }
+    }
+
+    Ok(groups)
+}
+
+/// Join `member_ip` into the Sonos group led by `coordinator_uuid` (`x-rincon:<UUID>`).
+pub async fn av_join_group(member_ip: &str, coordinator_uuid: &str) -> Result<(), String> {
+    let clean_uuid = coordinator_uuid
+        .trim()
+        .trim_start_matches("uuid:")
+        .to_string();
+    if clean_uuid.is_empty() {
+        return Err("Missing coordinator UUID".to_string());
+    }
+    let rincon_uri = format!("x-rincon:{clean_uuid}");
+    av_set_transport_uri(member_ip, &rincon_uri, "").await
+}
+
+/// Remove `member_ip` from its current Sonos group so it becomes a standalone speaker.
+pub async fn av_leave_group(member_ip: &str) -> Result<(), String> {
+    av_become_standalone_coordinator(member_ip).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,5 +688,25 @@ mod tests {
             items[0].album_art_uri,
             Some("http://192.168.1.50:1400/getaa?s=1&u=x-rincon-cpcontainer%3a1006206cplaylist".to_string())
         );
+    }
+
+    #[test]
+    fn test_parse_zone_group_state_xml() {
+        let soap = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
+            <s:Body>
+                <u:GetZoneGroupStateResponse xmlns:u="urn:schemas-upnp-org:service:ZoneGroupTopology:1">
+                    <ZoneGroupState>&lt;ZoneGroupState&gt;&lt;ZoneGroups&gt;&lt;ZoneGroup Coordinator=&quot;RINCON_AAA&quot; ID=&quot;RINCON_AAA:1&quot;&gt;&lt;ZoneGroupMember UUID=&quot;RINCON_AAA&quot; Location=&quot;http://192.168.1.10:1400/xml/device_description.xml&quot; ZoneName=&quot;Living Room&quot;/&gt;&lt;ZoneGroupMember UUID=&quot;RINCON_BBB&quot; Location=&quot;http://192.168.1.11:1400/xml/device_description.xml&quot; ZoneName=&quot;Kitchen&quot;/&gt;&lt;ZoneGroupMember UUID=&quot;RINCON_SUB&quot; Location=&quot;http://192.168.1.12:1400/xml/device_description.xml&quot; ZoneName=&quot;Living Room&quot; Invisible=&quot;1&quot;/&gt;&lt;/ZoneGroup&gt;&lt;/ZoneGroups&gt;&lt;/ZoneGroupState&gt;</ZoneGroupState>
+                </u:GetZoneGroupStateResponse>
+            </s:Body>
+        </s:Envelope>"#;
+
+        let groups = parse_zone_group_state_xml(soap).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].coordinator_uuid, "RINCON_AAA");
+        assert_eq!(groups[0].coordinator_name, "Living Room");
+        assert_eq!(groups[0].members.len(), 2);
+        assert!(groups[0].members[0].is_coordinator);
+        assert_eq!(groups[0].members[1].room_name, "Kitchen");
+        assert!(!groups[0].members[1].is_coordinator);
     }
 }
